@@ -1,10 +1,13 @@
 """Images in the composer, in the sent message and in a run's reply (RCHENLAB/AiScientist issue 115), under node:
 attach, paste and drop with thumbnails that can be removed, the limits, the notice for a model that cannot
-read images, a message's thumbnails (escaped, opening full size) and a run's figures inline.
+read images, a message's thumbnails (escaped, opening full size) and a run's figures inline. Then the page's
+CSS: every chat image is shown whole at a size that fits the message, the chat stays at the bottom as one
+loads, and the preview's Download is a styled button.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,6 +17,8 @@ import pytest
 from test_console_data_menu_js import _function
 
 APP = Path(__file__).resolve().parents[1] / "frontend" / "console" / "app.js"
+CSS = APP.with_name("styles.css")
+INDEX = APP.with_name("index.html")
 
 
 def _run_verbose(body: str) -> str:
@@ -256,3 +261,89 @@ await onDataDrop({});
 await new Promise((r) => setTimeout(r, 10));
 assert.deepEqual(chat.images.map((i) => i.name), ["only.png"]); assert.deepEqual(toasts, []);
 ''') == "ok"
+
+
+def _css_rules() -> dict[str, dict[str, str]]:
+    """Each selector of ``styles.css`` outside @media, with its declarations merged in file order (a later
+    rule wins, as in the browser for selectors of equal weight)."""
+    text = re.sub(r"/\*.*?\*/", "", CSS.read_text(encoding="utf-8"), flags=re.S)
+    text = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^{}]*\})*\s*\}", "", text)
+    rules: dict[str, dict[str, str]] = {}
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text):
+        decls = {k.strip(): v.strip() for k, v in (d.split(":", 1) for d in body.split(";") if ":" in d)}
+        for sel in selectors.split(","):
+            rules.setdefault(" ".join(sel.split()), {}).update(decls)
+    return rules
+
+
+def test_every_chat_image_is_shown_whole_and_fits_the_message():
+    rules = _css_rules()
+    # A reply's Markdown image, a run's figure and a picture in a sent message: shown at their own size
+    # or narrowed to the bubble, height in proportion, never cropped and never a fixed thumbnail box.
+    for sel in (".md-img", ".msg-img", ".msg-figure img"):
+        r = rules[sel]
+        assert r["max-width"] == "100%", sel
+        assert r["width"] == "auto" and r["height"] == "auto", sel
+        assert r["display"] == "block", sel
+        assert "100vh" in r["max-height"], sel                         # a tall figure is seen whole in the chat
+        assert "object-fit" not in r, sel                              # cover cropped them to 96 / 160 px boxes
+        assert r["cursor"] == "zoom-in", sel                           # a click still opens the preview
+    # The figures stack, each as wide as the message allows, with its whole name under it.
+    assert rules[".msg-figures"]["flex-direction"] == "column"
+    assert "width" not in rules[".msg-figure"] and rules[".msg-figure"]["max-width"] == "100%"
+    assert "nowrap" not in rules[".msg-figure figcaption"].get("white-space", "")
+    # Pictures side by side are not stretched to the tallest one's height.
+    assert rules[".msg-images"]["align-items"] == "flex-start"
+    assert rules[".msg-img"]["min-width"] == "0"
+
+
+def test_the_preview_download_is_a_styled_button_like_its_neighbours():
+    html = INDEX.read_text(encoding="utf-8")
+    link = re.search(r'<a id="filePreviewDownload"[^>]*>(.*?)</a>', html).group(0)
+    assert 'class="ghost small"' in link and "download" in link
+    assert "⬇" not in link and 'class="material-symbols-outlined msym"' in link   # the console's icon set
+    rules = _css_rules()
+    ghost = rules["a.ghost"]
+    # Before, only button.ghost had a rule: the link was the browser's underlined text.
+    assert ghost["text-decoration"] == "none" and ghost["color"] == "var(--accent)"
+    assert ghost["display"] == "inline-flex" and ghost["border-radius"] == "980px"
+    assert ghost["background"] == "transparent"
+    assert rules["a.ghost:hover"]["background"].startswith("rgba(var(--accent-rgb)")
+    assert "outline" in rules["a.ghost:focus-visible"]
+    assert rules["a.ghost.small"] == {"padding": rules["button.small"]["padding"], "font-size": rules["button.small"]["font-size"]}
+    # Colours come from the palette's tokens only, so the button follows the page's palette.
+    for sel in ("a.ghost", "a.ghost:hover", "a.ghost:active", "a.ghost:focus-visible"):
+        assert not re.search(r"#[0-9a-f]{3,8}\b", " ".join(rules[sel].values()), re.I), sel
+
+
+def test_the_chat_stays_at_the_bottom_while_an_image_loads_unless_the_reader_scrolled_up():
+    source = APP.read_text(encoding="utf-8")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = r"""
+const assert = require("assert");
+const listeners = {};
+const cs = { scrollTop: 0, scrollHeight: 1000, clientHeight: 400,
+  addEventListener(t, f, opt) { listeners[t] = { f, capture: opt === true || (opt && opt.capture) }; } };
+const $ = (id) => (id === "chatStream" ? cs : null);
+const state = {};
+""" + _function(source, "nearBottom") + _function(source, "stickToBottom") + _function(source, "wireChatScroll") + r"""
+wireChatScroll();
+assert.equal(listeners.load.capture, true);            // load does not bubble: caught on the way down
+cs.scrollTop = 600; listeners.scroll.f();               // at the bottom
+cs.scrollHeight = 1700;                                 // a figure loaded and grew the chat
+listeners.load.f({ target: { tagName: "IMG" } });
+assert.equal(cs.scrollTop, 1700);
+cs.scrollTop = 100; listeners.scroll.f();               // the reader scrolled up to read
+cs.scrollHeight = 2400;
+listeners.load.f({ target: { tagName: "IMG" } });
+assert.equal(cs.scrollTop, 100);                        // left where they are
+cs.scrollTop = 2000; listeners.scroll.f();
+cs.scrollHeight = 2600;
+listeners.load.f({ target: { tagName: "IFRAME" } });   // only images
+assert.equal(cs.scrollTop, 2000);
+console.log("ok");
+"""
+    run = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+    assert (run.stdout.strip() if run.returncode == 0 else run.stderr[-1500:]) == "ok"

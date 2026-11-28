@@ -8763,6 +8763,9 @@ function wireChatScroll() {
   if (!cs) return;
   state.stickBottom = true;
   cs.addEventListener("scroll", () => { state.stickBottom = nearBottom(cs); }, { passive: true });
+  // An image is shown at its size, which is known only once it has loaded: a reader at the bottom
+  // stays there as it grows (load does not bubble, so it is caught on the way down).
+  cs.addEventListener("load", (e) => { if (e.target && e.target.tagName === "IMG") stickToBottom(); }, true);
 }
 
 // ---- self-registration (UCI email + emailed code) --------------------------
