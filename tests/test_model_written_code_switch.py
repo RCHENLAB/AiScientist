@@ -290,6 +290,28 @@ def test_first_draft_runs_the_covered_step_and_names_the_closest_skill(library):
     assert f"The closest skill is `{SIGNATURE}`" in line and "It does not run as published" in line
 
 
+QC_BY_NAME = "**Quality control** — Filter low-quality cells with `run_scanpy_qc` at max_pct_mt 20."
+VELOCITY_MATCH = json.dumps({"unavailable": [{"step": 2, "closest_skill": "", "lacks": ""}], "needs": []})
+
+
+def test_a_registered_tool_named_by_its_scientific_name_is_covered(library):
+    """Staging, 2026-11-28: a mixed plan (65be3b732384) and a team-mode plan (06580d16e354) named
+    `run_scanpy_qc` and `run_pseudobulk_de`, the names their MCP server gives the registered
+    `mcp_` tools, and every step was held as one that names no tool."""
+    from aiscientist.agents.research_lab.tooling import _primary_tool, _registered_tool
+    assert _registered_tool(QC_BY_NAME) == "mcp_run_scanpy_qc"
+    assert _registered_tool("DE with `run_pseudobulk_de(sample_key=\"donor\")`") == "mcp_run_pseudobulk_de"
+    assert _registered_tool("Infer velocity with `run_velocity`, grouped by `majorclass`.") is None
+    assert _primary_tool(QC_BY_NAME) is None, "only the gate reads the scientific name"
+    assert not code_gate.needs_code(QC_BY_NAME)
+    assert not code_gate.needs_code("**DE** — Compare donors with `run_pseudobulk_de`.")
+    assert code_gate.needs_code("**Velocity** — Fit velocity with `run_velocity` on `majorclass`.")
+    lab, briefed, seen, events, on_event = _lab([QC_BY_NAME, VELOCITY], match=VELOCITY_MATCH)
+    result = lab.run("Run QC on this dataset, then infer RNA velocity trajectories", on_event)
+    assert set(briefed) == {QC_BY_NAME}, "the covered step runs, the held one does not"
+    assert [r["step"] for r in result.unavailable_steps] == [VELOCITY]
+
+
 def test_a_request_no_step_of_which_is_covered_runs_nothing(library):
     lab, briefed, seen, events, on_event = _lab([VELOCITY], match=NO_MATCH)
     result = lab.run("Infer RNA velocity trajectories for this dataset", on_event)

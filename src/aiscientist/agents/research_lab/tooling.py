@@ -386,6 +386,44 @@ def _declared_tools(step: str) -> frozenset[str]:
     return frozenset(c for c in candidates if c.startswith("run_"))
 
 
+@lru_cache(maxsize=4)
+def _registered_by_scientific_name(known: frozenset[str]) -> "dict[str, str]":
+    """``{scientific name: catalog name}`` for each registered MCP analysis tool of ``known``: the
+    name its server gives it (`run_scanpy_qc` for `mcp_run_scanpy_qc`). Only a name that one
+    catalog tool answers to is listed."""
+    owners: dict[str, set[str]] = {}
+    for name in known:
+        scientific = canonical_tool_name(name)
+        if scientific != name and scientific not in known:
+            owners.setdefault(scientific, set()).add(name)
+    return {scientific: next(iter(names)) for scientific, names in owners.items() if len(names) == 1}
+
+
+def _registered_tool(step: str) -> "str | None":
+    """The registered tool a step names by its scientific name, when it names no catalog tool.
+
+    A plan sometimes names a registered MCP tool that way: on staging (2026-11-28) a mixed plan and a
+    team-mode plan wrote `run_scanpy_qc` and `run_pseudobulk_de`, and with model-written code off the
+    code gate held every step as one that names no tool. Only the gate asks this. The rest of the
+    lab keeps reading such a step as it always has: a bare `deep_literature` is still the lab's own
+    literature step, not the registered `mcp_deep_literature` call."""
+    known = _known_tool_names()
+    if not known:
+        return None
+    try:
+        registered = _registered_by_scientific_name(known)
+    except Exception:  # noqa: BLE001 - classification degrades, it does not fail
+        return None
+    text = step or ""
+    first: "tuple[int, str] | None" = None
+    for rx in (_BACKTICK_NAME_RE, _ANY_TOOL_CALL_RE):
+        for m in rx.finditer(text):
+            name = registered.get(m.group(1))
+            if name and (first is None or m.start() < first[0]):
+                first = (m.start(), name)
+    return first[1] if first else None
+
+
 # ---------------------------------------------------------------------------
 # Plan-time tool checking (deterministic; runs BEFORE the reviewer sees the plan)
 #

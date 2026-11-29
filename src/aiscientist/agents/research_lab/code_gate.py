@@ -30,7 +30,7 @@ from ..loop_utils import safe_json_loads
 from ..plan_doc import PlanStep
 from .models import LabResult
 from .step_kinds import _is_literature_step, _is_report_step
-from .tooling import _declared_tools, _primary_tool
+from .tooling import _declared_tools, _primary_tool, _registered_tool
 
 if TYPE_CHECKING:
     from ..plan_doc import PlanDoc
@@ -40,10 +40,12 @@ EventFn = Callable[[dict[str, Any]], None]
 
 def needs_code(text: str, declared: "PlanStep | None" = None) -> bool:
     """Does this step need code the model writes? ``declared`` is the plan document's step, whose
-    ``tool`` is authoritative when it has one."""
+    ``tool`` is authoritative when it has one. A step that names a registered tool by its scientific
+    name (`run_scanpy_qc` for `mcp_run_scanpy_qc`) names that tool."""
     if _is_report_step(text) or _is_literature_step(text):
         return False
-    tool = declared.tool if declared is not None and declared.tool else _primary_tool(text)
+    tool = (declared.tool if declared is not None and declared.tool
+            else _primary_tool(text) or _registered_tool(text))
     return tool is None or tool in WITHHELD_TOOLS
 
 

@@ -42,11 +42,13 @@ echo "==> PostgreSQL"
 docker network create "$NET" >/dev/null
 docker run -d --name "$PG" --network "$NET" -e POSTGRES_USER=aiscientist -e POSTGRES_DB=aiscientist \
   -e POSTGRES_PASSWORD="$PGPASS" postgres:16-alpine >/dev/null
+# Ask over TCP: on first start the image runs a temporary server on the Unix socket only, to create
+# the database, then restarts. Only the real server listens on 127.0.0.1.
 for _ in $(seq 1 60); do
-  docker exec "$PG" pg_isready -q -U aiscientist -d aiscientist 2>/dev/null && break
+  docker exec "$PG" pg_isready -q -h 127.0.0.1 -U aiscientist -d aiscientist 2>/dev/null && break
   sleep 1
 done
-docker exec "$PG" pg_isready -q -U aiscientist -d aiscientist || fail "PostgreSQL did not start"
+docker exec "$PG" pg_isready -q -h 127.0.0.1 -U aiscientist -d aiscientist || fail "PostgreSQL did not start"
 
 echo "==> an empty volume, as a pod with fsGroup 10001 gets it"
 docker volume create "$VOL" >/dev/null

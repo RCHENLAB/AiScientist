@@ -607,7 +607,10 @@ class AnalysisAdapter:
         inputs = [row for row in (getattr(executor, "inputs", ()) or ()) if isinstance(row, dict) and row.get("path")]
         attached = [(dataset, dataset), (str(getattr(executor, "dataset_source", "") or ""), dataset)]
         if root:
-            attached.append((root, root))
+            # The bound folder by its own name too, as an input or the primary file is: a model that
+            # sees "Cell Ranger delivery: 1 library (Sample2_Ddx41)" sends dataset="Sample2_Ddx41"
+            # (staging run 55cb20a64da6: every run_cellqc call refused before any job).
+            attached.extend([(root, root), (PurePosixPath(root.rstrip("/")).name, root)])
         for row in inputs:
             path = str(row["path"])
             attached.extend([(path, path), (str(row.get("name") or ""), path), (PurePosixPath(path).name, path)])

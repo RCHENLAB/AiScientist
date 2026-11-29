@@ -249,6 +249,22 @@ def test_a_library_inside_the_bound_folder_is_refused_with_what_to_send_instead(
     assert "dataset" not in adapter.prepare({"dataset": root}, executor, tool="run_cellqc").arguments
 
 
+def test_the_bound_folder_binds_by_its_own_name(tmp_path):
+    """Staging run 55cb20a64da6 bound one library folder from the server's data; the model sent
+    dataset="Sample2_Ddx41", the name the bind message gave it, and every call was refused."""
+    server, = load_servers(config(tmp_path, "cellqc"))
+    adapter = AnalysisAdapter(server)
+    root = "/hpc/sessions/s1/inputs/data_Users_shared/deployment/Sample2_Ddx41"
+    executor = SimpleNamespace(dataset_path=f"{root}/filtered_feature_bc_matrix.h5",
+                               dataset_root=root, inputs=[])
+    for name in ("Sample2_Ddx41", root):
+        call = adapter.prepare({"dataset": name}, executor, tool="run_cellqc")
+        assert "dataset" not in call.arguments, "the container reads the bound folder itself"
+    with pytest.raises(ValueError) as err:
+        adapter.prepare({"dataset": "Sample1_WT"}, executor, tool="run_cellqc")
+    assert str(err.value) == "input path must identify exactly one attached dataset or input"
+
+
 # --- B2, continued: "Abort the run" ends the run as Stop does ---------------------------------------
 
 def _conn():
