@@ -12,6 +12,9 @@ It is built for the UCI vision research lab and runs at <https://AiScientist.eye
 site is open on the public internet. An account is registered with a `@uci.edu` email or created
 by an admin, and a run needs the user's own UCI HPC3 account.
 
+New to the site? The [user guide](docs/user_guide/README.md) ([中文](docs/user_guide/README.zh-CN.md))
+walks through every screen, step by step, with screenshots.
+
 ## How it works
 
 ```

@@ -3080,6 +3080,36 @@ def _file_kind(name: str) -> str:
     return _PREVIEW_KIND.get(Path(name).suffix.lower(), "other")
 
 
+# An MCP call's namespaced output folder, ``mcp/<server>/<analysis>/``, and the same folder once the
+# bundle is tidied (``extra/mcp/…``).
+_MCP_COPY = re.compile(r"^(?:extra/)?mcp/[^/]+/[^/]+/(.+)$")
+
+
+def _artifact_items(art: Path, owner: str, run_id: str) -> "list[dict]":
+    """The run's files as the chat's results block lists them, each once.
+
+    An analysis MCP call keeps its outputs in its own folder and also publishes them at the paths
+    the reports read (``figures/``, ``tables/``, ``data/``; ``agents/mcp_analysis.COLLECT``). Both
+    were listed, so the block of staging run 6dd4454c9af2 showed ``violin_cellqc_after_qc.png``
+    twice. The MCP folder's copy of a file published beside it (same path, same size) is left out
+    here; the Downloads panel still shows the whole folder."""
+    files = sorted(p for p in art.rglob("*") if p.is_file())
+
+    def published_copy(p: Path) -> bool:
+        m = _MCP_COPY.match(p.relative_to(art).as_posix())
+        if not m:
+            return False
+        alias = art / m.group(1)
+        try:
+            return alias.is_file() and alias.stat().st_size == p.stat().st_size
+        except OSError:
+            return False
+
+    return [{"name": p.name, "kind": _file_kind(p.name), "summary": _file_kind(p.name),
+             "url": f"/api/file/{owner}/{run_id}/{p.relative_to(art).as_posix()}"}
+            for p in files if not published_copy(p)]
+
+
 # Preference order for picking a folder's "primary" data file — the one handed to the typed tools
 # (a matrix → the QC/DE line; a VCF → annotate_variants / run_lirical). The whole folder stays
 # reachable to run_code regardless of this pick.
@@ -11074,11 +11104,7 @@ async def _run_corpus_scan(conn: Connection, req: LabRequest,
             # The curation tables are what "Save tables to my data" saves (issue 46); a scan that
             # wrote none still offers its own genes.csv, once.
             await asyncio.to_thread(_stamp_literature_result, conn, run_id, art)
-        items = [
-            {"name": p.name, "kind": _file_kind(p.name), "summary": _file_kind(p.name),
-             "url": f"/api/file/{conn.owner}/{run_id}/{p.relative_to(art).as_posix()}"}
-            for p in sorted(art.rglob("*")) if p.is_file()
-        ]
+        items = _artifact_items(art, conn.owner, run_id)
         if items:
             conn.push({"type": "artifacts", "items": items, "bundle_url": f"/api/bundle/{conn.owner}/{run_id}"})
         else:
@@ -12328,11 +12354,7 @@ async def _run_literature(conn: Connection, req: LabRequest, route: Any = None, 
         await asyncio.to_thread(_save_literature_answer, art, question, answer, collected, cited)
         await asyncio.to_thread(_stamp_literature_result, conn, run_id, art)
         await asyncio.to_thread(_write_result_metadata, conn, run_id, art, req, {}, "done", [], [llm.model])
-        items = [
-            {"name": p.name, "kind": _file_kind(p.name), "summary": _file_kind(p.name),
-             "url": f"/api/file/{conn.owner}/{run_id}/{p.relative_to(art).as_posix()}"}
-            for p in sorted(art.rglob("*")) if p.is_file()
-        ]
+        items = _artifact_items(art, conn.owner, run_id)
         if items:
             conn.push({"type": "artifacts", "items": items, "bundle_url": f"/api/bundle/{conn.owner}/{run_id}"})
         summary = ((f"Literature answer citing {len(cited)} of {len(papers)} papers"
@@ -17008,11 +17030,7 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             "done" if (result and result.converged) else "incomplete",
             result.to_dict().get("rounds") if result else [], [model])
         # Publish the run's files (browsable + previewable + "download all") to the UI.
-        items = [
-            {"name": p.name, "kind": _file_kind(p.name), "summary": _file_kind(p.name),
-             "url": f"/api/file/{conn.owner}/{run_id}/{p.relative_to(art).as_posix()}"}
-            for p in sorted(art.rglob("*")) if p.is_file()
-        ]
+        items = _artifact_items(art, conn.owner, run_id)
         conn.push({"type": "artifacts", "items": items, "bundle_url": f"/api/bundle/{conn.owner}/{run_id}"})
         # Remember this run so a follow-up can aim at it (re-run a step, start fresh from the same
         # dataset) without re-identifying it; also echoed to the UI to persist client-side.
@@ -18194,7 +18212,8 @@ def _brief_qc_lines(qc: "dict[str, Any] | None", art: Path) -> "list[str]":
             removed = lib.get("removed_only_by") or {}
             if not removed and lib.get("doublets_removed") is None:
                 continue
-            row = metrics.get(str(lib.get("sample")), {})
+            # CellQC's table keeps CellQC's own name for a library the reply names by its dataset.
+            row = metrics.get(str(lib.get("cellqc_sample") or lib.get("sample")), {})
             # The *_only counts are the cells that failed that threshold alone; a cell can fail
             # several, so each threshold's total is larger.
             total = {"min_counts": _metric_int(row, "filter_fail_mincount"),
@@ -18494,6 +18513,13 @@ _QC_FULL_FIELDS = ("libraries", "warnings", "notes", "thresholds", "threshold_de
 
 
 def _qc_complete_result(art: "Path | None", r: dict) -> dict:
+    """The QC result ``r`` as the reply and the short report show it: whole
+    (:func:`_qc_whole_result`), with its libraries named as the run names them
+    (:func:`_qc_named_by_dataset`)."""
+    return _qc_named_by_dataset(art, _qc_whole_result(art, r))
+
+
+def _qc_whole_result(art: "Path | None", r: dict) -> dict:
     """``r`` with what its bounded preview left out, from the complete result of the same call.
 
     A large MCP response reaches the step as a preview of a few KB (``mcp_result_summary``, and the
@@ -18777,23 +18803,42 @@ def _qc_ending_text(outcome: "dict[str, Any]") -> str:
     return text
 
 
+def _run_cellranger_layout(art: "Path | None") -> "dict | None":
+    """The run's Cell Ranger delivery as its start recorded it (``data/dataset_results.json`` →
+    ``cellranger_layout``: each library named after its dataset), or None."""
+    if art is None:
+        return None
+    try:
+        dr = json.loads((Path(art) / "data" / "dataset_results.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    layout = dr.get("cellranger_layout") if isinstance(dr, dict) else None
+    return layout if isinstance(layout, dict) else None
+
+
+def _qc_named_by_dataset(art: "Path | None", r: dict) -> dict:
+    """``r`` with each library the QC tool named after its folder's directory named as the run names
+    it (``reporting.qc_summary.named_by_dataset``, from the run's recorded Cell Ranger delivery).
+    Staging run 6dd4454c9af2 QC'd the uploaded dataset ``Ddx41_sample2``, kept on the server as
+    ``…/datasets/<uuid>/original``: its reply said "`run_cellqc` on original", its warnings named
+    ``original``, and it listed ``Ddx41_sample2`` as bound but not QC'd."""
+    from ..reporting.qc_summary import named_by_dataset
+    return named_by_dataset(r, _run_cellranger_layout(art))
+
+
 def _qc_bound_not_qcd(art: Path, r: dict) -> "list[str]":
     """The bound libraries a QC result leaves out: the run's Cell Ranger delivery
-    (``data/dataset_results.json`` → ``cellranger_layout``, the sample ids run_cellqc runs under)
-    less the libraries the result reports. [] when the result names no library (scanpy QC) or the
-    run recorded no delivery. Run cfc9b93a7ac5 bound three libraries, QC'd one, and its reply named
-    only that one."""
-    qcd = {str(lib.get("sample")) for lib in (r.get("libraries") or [])
+    (:func:`_run_cellranger_layout`, each library named after its dataset) less the libraries the
+    result reports, by the run's names (:func:`_qc_named_by_dataset`). [] when
+    the result names no library (scanpy QC) or the run recorded no delivery. Run cfc9b93a7ac5 bound
+    three libraries, QC'd one, and its reply named only that one."""
+    qcd = {str(lib.get("sample")) for lib in (_qc_named_by_dataset(art, r).get("libraries") or [])
            if isinstance(lib, dict) and lib.get("sample")}
     if not qcd:
         return []
-    try:
-        dr = json.loads((art / "data" / "dataset_results.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    layout = dr.get("cellranger_layout") if isinstance(dr, dict) else None
+    layout = _run_cellranger_layout(art)
     bound = [str(lib.get("sample")) for lib in ((layout or {}).get("libraries") or [])
-             if isinstance(lib, dict) and lib.get("sample")] if isinstance(layout, dict) else []
+             if isinstance(lib, dict) and lib.get("sample")]
     return [name for name in dict.fromkeys(bound) if name not in qcd]
 
 
@@ -18893,6 +18938,9 @@ def _dataset_section(art: Path, result: Any = None) -> str:
     kind = dr.get("dataset_kind")
     qc = _qc_step_result(result)
     layout = dr.get("cellranger_layout")
+    if qc:
+        from ..reporting.qc_summary import named_by_dataset
+        qc = (qc[0], named_by_dataset(qc[1], layout if isinstance(layout, dict) else None))
     if isinstance(layout, dict) and layout.get("libraries"):
         # A folder of Cell Ranger libraries (recorded by _record_input_layout): name the delivery.
         # Its size comes from the profile when one of its files was parsed, else from the QC step.

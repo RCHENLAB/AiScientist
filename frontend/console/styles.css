@@ -123,6 +123,10 @@ body {
 .icon-toggle:hover { background: rgba(0, 0, 0, 0.05); color: var(--text-secondary); }
 .icon-toggle.active { color: var(--accent); background: rgba(var(--accent-rgb), 0.1); }
 .brand .icon-toggle { margin-right: 4px; }
+/* The user guide, opened in a new tab: a link drawn like the panel toggles beside it. */
+.help-link { text-decoration: none; }
+.help-link .msym { font-size: 20px; }
+.login-guide { margin-top: 10px; }
 .panel {
   background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);

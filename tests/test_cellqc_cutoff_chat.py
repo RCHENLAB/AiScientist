@@ -429,3 +429,96 @@ def test_a_cellqc_step_is_the_qc_step_a_reply_points_at():
     verdict, topic, steps = resolve_plan_reference(
         "raise the mitochondrial limit to 20 and cluster at resolution 0.8", [QC, CLUSTER])
     assert verdict == "ok", (verdict, topic, steps)
+
+
+# --- the value before the name, and the value it replaces (staging v0.4.26rc4, 2026-11-29) -------------
+# "Use 15% as the mitochondrial cutoff instead of 10%." was answered "Nothing was changed", with the
+# default as the example: the value before the name was read only right before it ("15% mitochondrial").
+
+@pytest.mark.parametrize("text, changes", [
+    ("Use 15% as the mitochondrial cutoff instead of 10%.", {"max_pct_mt": 15.0}),
+    ("Use 15% as the mitochondrial cutoff.", {"max_pct_mt": 15.0}),
+    ("use 1000 as the minimum counts per cell", {"min_counts": 1000}),
+    ("make 300 the minimum genes", {"min_features": 300}),
+    ("Use 15% instead of 10% as the mitochondrial cutoff", {"max_pct_mt": 15.0}),
+    ("Use 15%, not 10%, as the mito cutoff", {"max_pct_mt": 15.0}),
+    ("Use a 15% cutoff for mitochondrial reads", {"max_pct_mt": 15.0}),
+    ("Use 15% for mito and 1000 as the minimum counts", {"max_pct_mt": 15.0, "min_counts": 1000}),
+    ("Use 1000 for min_counts and 250 for min_features", {"min_counts": 1000, "min_features": 250}),
+    ("15% should be the mitochondrial cutoff", {"max_pct_mt": 15.0}),
+    ("The mitochondrial cutoff should be 15%", {"max_pct_mt": 15.0}),
+    ("I want the mito cutoff to be 15%", {"max_pct_mt": 15.0}),
+])
+def test_a_value_said_before_the_name_or_with_should_be_is_read(text, changes):
+    reading = read_cutoffs(text)
+    assert (reading.changes, reading.problems) == (changes, [])
+    assert reading.only, "nothing else is asked, so code alone applies it"
+
+
+@pytest.mark.parametrize("text", [
+    "Use 15% as the mitochondrial cutoff instead of 10%.",
+    "Use 15% instead of 10% mitochondrial",
+    "Set the mitochondrial cutoff to 15% rather than 10",
+    "Change the mitochondrial cutoff of 10% to 15%",
+    "Change from 10% mito limit to 15%",
+])
+def test_the_value_being_replaced_is_not_the_new_value(text):
+    assert read_cutoffs(text).changes == {"max_pct_mt": 15.0}
+
+
+def test_a_replaced_value_after_the_new_one_does_not_count_as_another_request():
+    assert read_cutoffs("Set min_counts to 1,000 (not 500)").changes == {"min_counts": 1000}
+    assert read_cutoffs("Set min_counts to 1,000 (not 500)").only is True
+
+
+@pytest.mark.parametrize("text", [
+    "Rather than 10% mitochondrial, use 15%",
+    "Instead of max_pct_mt = 10, use 15",
+    "Instead of a 10% mitochondrial cutoff, use 15%",
+])
+def test_a_value_after_instead_of_is_never_set_even_when_the_new_one_cannot_be_placed(text):
+    # Left to the other ways a plan is revised, like any reply the reader does not read for certain.
+    assert read_cutoff_request(text) == ({}, [])
+
+
+@pytest.mark.parametrize("text", [
+    "Use 20 PCs for the clustering",
+    "The median is 1500 counts per cell",
+    "Keep 2000 genes per cell for the HVG step",
+    "Use 15 for mito regression",
+])
+def test_a_number_before_a_cutoff_word_without_joining_words_is_not_a_cutoff(text):
+    assert read_cutoff_request(text) == ({}, [])
+
+
+@pytest.mark.parametrize("text, setting, given", [
+    ("I want the mitochondrial cutoff around 15%", "max_pct_mt", "15"),
+    ("Set the mitochondrial cutoff instead of 10% to 15%", "max_pct_mt", "15"),
+    ("the minimum genes per cell: go with 250", "min_features", "250"),
+    ("I want the min counts per cell around 1,000", "min_counts", "1,000"),
+])
+def test_a_number_that_cannot_be_placed_is_suggested_rather_than_the_default(text, setting, given):
+    changes, problems = read_cutoff_request(text)
+    assert changes == {} and len(problems) == 1
+    assert f"If you meant {given}, say “set {setting} to {given}”" in problems[0]
+
+
+@pytest.mark.parametrize("text, why", [
+    ("raise the mito limit at resolution 0.8", "for example “set max_pct_mt to 10.0”"),
+    ("raise the mito limit and cluster at resolution 0.8", "for example “set max_pct_mt to 10.0”"),
+    ("I want the mito cutoff around 150%", "cannot be above 100"),
+])
+def test_a_number_meant_for_something_else_or_out_of_range_is_not_suggested(text, why):
+    changes, problems = read_cutoff_request(text)
+    assert changes == {} and len(problems) == 1 and why in problems[0]
+
+
+def test_the_staging_reply_sets_the_cutoff_without_the_model():
+    calls: list = []
+    counts: dict = {}
+    _result, events, _seen = _run(_lab(calls, counts), "Use 15% as the mitochondrial cutoff instead of 10%.")
+    assert "revise" not in counts and "patch" not in counts and counts["plan"] == 1
+    assert not [e for e in _of(events, "plan_answer") if e["answer"].startswith("Nothing was changed")]
+    rows = _cutoffs(events)
+    assert (rows["max_pct_mt"]["value"], rows["max_pct_mt"]["changed"]) == (15.0, True)
+    assert _ran(calls, "mcp_run_cellqc") == [{"min_counts": 500, "min_features": 300, "max_pct_mt": 15.0}]

@@ -573,6 +573,9 @@ def test_setup_staging_makes_a_second_site_that_follows_pre_releases(server):
     gateway = pkg / "src" / "aiscientist" / "gateway"
     gateway.mkdir(parents=True)
     (gateway / "settings.py").write_text('os.environ.get("AISCIENTIST_SLURM_JOB_PREFIX", "")\n')
+    catalog = pkg / "src" / "aiscientist" / "agents" / "mcp_catalog" / "mcp_servers.json"
+    catalog.parent.mkdir(parents=True)
+    shutil.copy(DEPLOY.parent / "src" / "aiscientist" / "agents" / "mcp_catalog" / "mcp_servers.json", catalog)
     prod = tmp / "prod"
     (prod / "config").mkdir(parents=True)
     (prod / "config" / ".env").write_text(
@@ -582,7 +585,11 @@ def test_setup_staging_makes_a_second_site_that_follows_pre_releases(server):
         "AISCIENTIST_STATE_DIR=/prod/state\nAISCIENTIST_SMTP_HOST=smtp.example.edu\n"
         "AISCIENTIST_SMTP_PASSWORD=<password>\nAISCIENTIST_LAB_LLM_API_KEY=<key>\n"
         "AISCIENTIST_KEY_SERVICE=http://127.0.0.1:8899\nAISCIENTIST_SHARED_LLM=1\nAISCIENTIST_WORKER_NODE=1\n"
-        "AISCIENTIST_SLURM_JOB_PREFIX=prd-\nAISCIENTIST_TEST_SITE_DAYS=999\n")
+        "AISCIENTIST_SLURM_JOB_PREFIX=prd-\nAISCIENTIST_TEST_SITE_DAYS=999\n"
+        # The MCP servers' settings carry no AISCIENTIST_ prefix.
+        "LIRICAL_DATA_DIR=/lab/reference/lirical/data\nSCRNA_GENESETS_DIR=/lab/reference/genesets\n"
+        'LITERATURE_ANSWER_LENGTH="about 500 words"\nLITERATURE_MODEL_KEY_FILE=/prod/keys/literature\n'
+        "UNRELATED_SETTING=1\n")
     (prod / "data" / "reference" / "genesets").mkdir(parents=True)
     (prod / "data" / "reference" / "genesets" / "KEGG.gmt").write_text("P\td\tG1\n")
     calls = tmp / "systemctl.log"
@@ -614,9 +621,11 @@ def test_setup_staging_makes_a_second_site_that_follows_pre_releases(server):
     conf = server.env_file.read_text()
     assert stat.S_IMODE(server.env_file.stat().st_mode) == 0o600
     for kept in ("AISCIENTIST_HPC_HOST=hpc.example.edu", "AISCIENTIST_SCIENTIST_MAX_TOKENS=8000",
-                 "AISCIENTIST_VLLM_MODEL=org/model"):
+                 "AISCIENTIST_VLLM_MODEL=org/model", "LIRICAL_DATA_DIR=/lab/reference/lirical/data",
+                 "SCRNA_GENESETS_DIR=/lab/reference/genesets", 'LITERATURE_ANSWER_LENGTH="about 500 words"'):
         assert kept in conf
-    for gone in ("<password>", "<key>", "smtp.example.edu", "8899", "/prod/state", "prd-"):
+    for gone in ("<password>", "<key>", "smtp.example.edu", "8899", "/prod/state", "prd-", "/prod/keys",
+                 "UNRELATED_SETTING"):
         assert gone not in conf
     for own in (f"AISCIENTIST_DATABASE_URL=sqlite:///{root}/state/aiscientist.db",
                 f"AISCIENTIST_STATE_DIR={root}/state", f"AISCIENTIST_RESULTS_DIR={root}/data/analysis_results",
@@ -635,6 +644,17 @@ def test_setup_staging_makes_a_second_site_that_follows_pre_releases(server):
     assert f"Environment=AISCIENTIST_ROOT={root}" in (units / "aiscientist-staging-deploy.service").read_text()
     assert "restart aiscientist-staging.service" in (sudoers / "aiscientist-staging-restart").read_text()
     assert "enable --now aiscientist-staging-deploy.timer" in calls.read_text()
+
+    # On a site set up already, config/.env is kept; the check names the MCP settings it lacks.
+    r = server.run("--tag", "v1.1.0rc1", script=setup, **env)
+    assert r.returncode == 0 and "has the production site's MCP server settings" in r.stdout, r.stdout + r.stderr
+    server.env_file.write_text("".join(line for line in conf.splitlines(keepends=True)
+                                       if not line.startswith("LIRICAL_DATA_DIR=")))
+    r = server.run("--tag", "v1.1.0rc1", script=setup, **env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "lacks MCP server settings" in r.stdout and "  LIRICAL_DATA_DIR=/lab/reference/lirical/data" in r.stdout
+    assert "SCRNA_GENESETS_DIR" not in r.stdout                  # the ones it has are not listed
+    server.env_file.write_text(conf)
 
     # What the staging timer then does: the next pre-release, by the staging site's own deploy.env.
     server.package("v1.1.0rc2")
@@ -658,6 +678,10 @@ def test_setup_staging_makes_a_second_site_that_follows_pre_releases(server):
                         ("a b", "starting with a letter or digit")):
         r = server.run("--tag", "v1.1.0rc1", script=setup, **{**env, "STAGING_SLURM_JOB_PREFIX": prefix})
         assert r.returncode == 1 and why in r.stderr, (prefix, r.stderr)
+    catalog.unlink()                                      # a package without the MCP catalog
+    r = server.run("--tag", "v1.1.0rc1", script=setup, **env)
+    assert r.returncode != 0 and "no MCP server settings named" in r.stdout, r.stdout + r.stderr
+    shutil.copy(DEPLOY.parent / "src" / "aiscientist" / "agents" / "mcp_catalog" / "mcp_servers.json", catalog)
     (gateway / "settings.py").unlink()                    # a release from before the prefix
     r = server.run("--tag", "v1.1.0rc1", script=setup, **env)
     assert r.returncode != 0 and "would take the production site's names" in r.stdout, r.stdout + r.stderr

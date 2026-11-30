@@ -71,6 +71,8 @@ snapshot before then.
 | `check_croissant.py` | Validate `croissant.json` files as AiScientist does: its own rules, then mlcroissant when installed (`pip install -e ".[metadata]"`). See `docs/development/metadata.md`. Exits 1 when one fails. | laptop or gateway | read-only |
 | `refactor/split_tools.py` | Reorganise `src/aiscientist/tools` into one folder per tool, derived from the current files. | laptop | the working tree |
 | `refactor/extract_repos.py` | Rehearse splitting the repository into AiScientist, AiScientist-tools and AiScientist-skills with history, in fresh clones under `--out`. See `docs/architecture/REPO_SPLIT.md`. | laptop | new clones only |
+| `user_guide/build_images.py` | Turn the raw user-guide captures into `docs/user_guide/images/`: crop each to its step, scale whole-window shots to 1800 px, write WebP. Its list says which capture each image comes from. | laptop | `docs/user_guide/images/` |
+| `user_guide/capture_helpers.js`, `user_guide/capture_overlay.js` | Take the user-guide screenshots with the Playwright MCP browser: a 2x capture, numbered boxes drawn over the real page, the capturing account's identifiers swapped for the example ones, what only admins see hidden. Usage in the first file's header. | laptop (browser) | PNGs in the folder you name |
 
 ## Reference data and test data
 

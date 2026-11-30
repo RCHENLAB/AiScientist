@@ -23,6 +23,56 @@ QC_SUMMARY_POLICY = (
 _DOUBLET_KAPPA_LOW = 0.2
 
 
+def dataset_names(result: dict, layout: "dict | None") -> "dict[str, str]":
+    """``{name in the QC result: the run's name}`` for each bound library that a QC result names
+    after its folder's directory rather than its dataset. ``layout`` is the run's Cell Ranger
+    delivery as its start recorded it (``cellranger_layout``: each library named after its dataset).
+
+    The CellQC MCP server is given the bound folders' paths only, and names a library that is its
+    folder after the directory (``tools.api.cellranger_directory_sample_names``): an uploaded folder
+    is kept as ``…/datasets/<uuid>/original``, so its library comes back as "original". A name is
+    mapped only when the result reports the folder's name and not the dataset's: a result that
+    already names its libraries by dataset is left as it is."""
+    from ..tools.api import cellranger_directory_sample_names
+    qcd = {str(lib.get("sample")) for lib in ((result.get("libraries") or []) if isinstance(result, dict) else [])
+           if isinstance(lib, dict) and lib.get("sample")}
+    if not (qcd and isinstance(layout, dict)):
+        return {}
+    libs = [lib for lib in layout.get("libraries") or [] if isinstance(lib, dict)]
+    return {folder: str(lib.get("sample")) for folder, lib in
+            zip(cellranger_directory_sample_names(layout), libs)
+            if lib.get("sample") and folder != str(lib.get("sample"))
+            and folder in qcd and str(lib.get("sample")) not in qcd}
+
+
+def named_by_dataset(result: dict, layout: "dict | None") -> dict:
+    """``result`` with its libraries named as the run names them (:func:`dataset_names`): each
+    library's ``sample``, with the tool's own name kept as ``cellqc_sample`` (CellQC's metrics table
+    and files still use it), the libraries it excluded, and the warnings and notes that name one.
+    ``result`` itself when no name changes."""
+    names = dataset_names(result, layout)
+    if not names:
+        return result
+    # A library's name as a word of its own: not part of a path, a file name (original.h5ad) or
+    # another name (original_2, Sample_original).
+    pattern = re.compile(r"(?<![\w./-])(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+                         + r")(?![\w/-]|\.\w)")
+
+    def text(value):
+        return pattern.sub(lambda m: names[m.group(1)], value) if isinstance(value, str) else value
+
+    out = dict(result)
+    out["libraries"] = [{**lib, "sample": names[str(lib.get("sample"))], "cellqc_sample": lib.get("sample")}
+                        if isinstance(lib, dict) and str(lib.get("sample")) in names else lib
+                        for lib in result.get("libraries") or []]
+    if isinstance(result.get("excluded_libraries"), list):
+        out["excluded_libraries"] = [names.get(str(s), s) for s in result["excluded_libraries"]]
+    for key in ("warnings", "notes"):
+        if isinstance(result.get(key), list):
+            out[key] = [text(w) for w in result[key]]
+    return out
+
+
 def doublet_count_lines(lib: dict) -> list[str]:
     """Default display: only the number removed, never caller scores or comparisons."""
     dbl, filt = lib.get("doublets_removed"), lib.get("cells_after_filter")

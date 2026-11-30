@@ -8,9 +8,14 @@ pure, no model call, no I/O — so the same sentence gives the same answer every
 * :func:`read_cutoffs` finds each cutoff the reply names together with the number it is set to,
   and says whether the reply asks for anything else. Only a certain reading counts: the cutoff's
   name, at most a few words such as "per cell" or "threshold", an optional joining word ("to",
-  "=", "at") and the number. "Cluster at resolution 0.8 and regress mito" names no cutoff, so it
-  is left to the other ways a plan is revised; "raise the mitochondrial limit by 5" names one
-  without the value to use, which is explained back.
+  "=", "at", "should be") and the number; or the number first, then at most a few joining words
+  and the name ("use 15% as the mitochondrial cutoff", "make 300 the minimum genes", "use a 15%
+  cutoff for mito"). A value the reply says it replaces ("instead of 10%", "rather than 10",
+  "from 10", "not 10") is read past, never taken as the new one. "Cluster at resolution 0.8 and
+  regress mito" names no cutoff, so it is left to the other ways a plan is revised; "raise the
+  mitochondrial limit by 5" names one without the value to use, which is explained back, and when
+  the clause has a number that could not be placed ("the mitochondrial cutoff around 15%"), the
+  explanation suggests that number rather than the default.
 * :func:`cutoff_rows` is what the plan card shows for a step: every cutoff the step's tool takes,
   with its value, unit, and whether it is the default or has been changed.
 
@@ -33,7 +38,8 @@ class Cutoff:
     high: float          # the largest value that can be used
     fallback: Any        # the default when the tool's schema does not state one
     strong: str          # a name that is always this cutoff ("mito limit"): without a value it is asked for
-    weak: str            # a name that is this cutoff only with a value right after it ("mito content 20")
+    weak: str            # a name that is this cutoff only with a value: right after it ("mito content 20")
+                         # or before it with a joining word ("20 as the mito content")
 
 
 _MT = r"(?:mitochondri(?:al|a)|mito|mt)"
@@ -68,14 +74,46 @@ _VALUE = rf"(?<![\w.])(?P<value>{_NUMBER})(?!\w)\s*(?P<unit>%|percent\b)?"
 # Words that may stand between a cutoff's name and its value: "minimum genes per cell threshold to 200".
 _GAP = (r"(?:\s+(?:per|cells?|barcodes?|nucleus|nuclei|droplets?|cut-?off|threshold|limit|cap|filter|"
         r"minimum|maximum|value|setting|in|for|the|qc|step|cellqc|run_cellqc)\b){0,4}")
-_FROM = rf"(?:\s+from\s+{_NUMBER}\s*(?:%|percent\b)?)?"
-_TAIL = re.compile(rf"{_GAP}{_FROM}\s*(?:(?:to|at|of|as|is|be)\b|=|:|->|→)?\s*{_VALUE}", re.I)
+# The value being changed, before the new one: "from 10 to 15", "the mito cutoff of 10% to 15%".
+_FROM = (rf"(?:\s+from\s+{_NUMBER}\s*(?:%|percent\b)?"
+         rf"|\s+of\s+{_NUMBER}\s*(?:%|percent\b)?(?=\s*(?:to\b|->|→)))?")
+_BE = r"(?:(?:should|would|will|must|can|could|to)\s+)?be"
+_TAIL = re.compile(rf"{_GAP}{_FROM}\s*(?:(?:{_BE}|to|at|of|as|is)\b|=|:|->|→)?\s*{_VALUE}", re.I)
 _BARE_TAIL = re.compile(rf"\s*(?:(?:to|at)\b|=|:)\s*{_VALUE}", re.I)
 _RELATIVE = re.compile(rf"{_GAP}\s+by\s+{_NUMBER}", re.I)
+# The value a reply says it replaces: "15% instead of 10%", "to 1,000 (not 500)". It is read past and
+# never taken as the new value; nor is a number right after "from" or "by" ("from 10%", "by 5").
+_OLD = r"(?:instead\s+of|rather\s+than|in\s+place\s+of|not)"
+_WAS = r"(?:(?:the|a|an)\s+)?(?:(?:current|default|old|previous)\s+)?"
+_REPLACED = rf"\s*[,(]?\s*{_OLD}\s+{_WAS}{_NUMBER}(?!\w)\s*(?:%|percent\b)?\s*\)?"
+_REPLACED_TAIL = re.compile(_REPLACED, re.I)
+_AFTER_OLD = re.compile(rf"\b{_OLD}\s+{_WAS}$", re.I)
+_AFTER_CHANGE = re.compile(rf"\b(?:{_OLD}|from|by)\s+{_WAS}$", re.I)
 # "25% mitochondrial": the value before the name, with its percent sign.
 _VALUE_FIRST = re.compile(
-    rf"(?<![\w.])(?P<value>{_NUMBER})\s*(?:%|percent\b)\s+(?:of\s+)?{_MT}\b"
+    rf"(?<![\w.])(?P<value>{_NUMBER})\s*(?:%|percent\b)(?:{_REPLACED})?\s+(?:of\s+)?{_MT}\b"
     rf"(?:\s+(?:reads?|counts?|genes?|content|rna|limit|cut-?off|threshold|cap)\b)*", re.I)
+# The value before the name with a few words between: "use 15% as the mitochondrial cutoff", "make 300
+# the minimum genes", "use a 15% cutoff for mitochondrial reads". A strong name may follow the value
+# directly; a weak name, or a bare "mito" that ends the clause, needs a joining word or "cutoff for".
+_JOIN = rf"(?:as|for|is|{_BE}|becomes?)"
+_ARTICLE = r"(?:the|a|an|our|my|new)"
+_LEAD = r"(?:cut-?off|threshold|limit|cap|ceiling|floor|maximum|max|minimum|min|filter)\s+(?:for|of|on)(?:\s+the)?"
+_MAY_LINK = rf"(?:\s+{_JOIN})?(?:\s+{_ARTICLE})?(?:\s+{_LEAD})?"
+_MUST_LINK = rf"(?:\s+{_JOIN}(?:\s+{_ARTICLE})?(?:\s+{_LEAD})?|(?:\s+{_ARTICLE})?\s+{_LEAD})"
+_CLAUSE_END = r"(?=\s*(?:$|[.,;:!?)]|\band\b|\bthen\b))"
+
+
+def _value_linked(spec: Cutoff) -> "re.Pattern[str]":
+    names = rf"{_MAY_LINK}\s+(?:{spec.strong})|{_MUST_LINK}\s+(?:{spec.weak})"
+    if spec.name == "max_pct_mt":
+        names += rf"|{_MUST_LINK}\s+{_MT}\b{_CLAUSE_END}"
+    return re.compile(rf"(?<![\w.])(?P<value>{_NUMBER})(?!\w)\s*(?:%|percent\b)?(?:{_REPLACED})?,?"
+                      rf"(?:{names})", re.I)
+
+
+_VALUE_LINKED = {name: _value_linked(spec) for name, spec in CUTOFFS.items()}
+_A_NUMBER = re.compile(rf"(?<![\w.]){_NUMBER}(?!\w)")
 # A cutoff asked for without saying which: "change the QC cutoff to 20".
 _GENERIC = re.compile(r"\b(?:qc|quality[- ]control|quality|filtering|filter|cellqc)\s+(?:cut-?offs?|thresholds?|limits?)\b"
                       r"|\b(?:cut-?offs?|thresholds?)\s+(?:for|of)\s+(?:qc|quality[- ]control|filtering)\b", re.I)
@@ -90,6 +128,11 @@ _FILLER = frozenset("""
     cut off threshold thresholds limit limits cap filter filters filtering qc cellqc run_cellqc quality
     control step value values setting settings plan this that cell cells barcode barcodes per percent up
     down so be is
+""".split())
+# Words after which a number that could not be placed may still be the value meant ("around 15%").
+_NEAR_VALUE = _FILLER | frozenset("""
+    around about roughly approximately near with like say under below over above most least max
+    maximum min minimum go using maybe perhaps
 """.split())
 
 
@@ -125,11 +168,47 @@ def _range_problem(spec: Cutoff, value: float, given: str) -> str:
     return ""
 
 
-def _clause(text: str, start: int, end: int) -> str:
-    """The clause around ``text[start:end]``: from the break before it to the break after it."""
+def _clause_bounds(text: str, start: int, end: int) -> "tuple[int, int]":
+    """Where the clause around ``text[start:end]`` begins and ends: the break before it and the
+    break after it."""
     breaks = [m.end() for m in _CLAUSE_BREAK.finditer(text, 0, start)]
     after = _CLAUSE_BREAK.search(text, end)
-    return text[breaks[-1] if breaks else 0:after.start() if after else len(text)]
+    return (breaks[-1] if breaks else 0), (after.start() if after else len(text))
+
+
+def _clause(text: str, start: int, end: int) -> str:
+    """The clause around ``text[start:end]``: from the break before it to the break after it."""
+    lo, hi = _clause_bounds(text, start, end)
+    return text[lo:hi]
+
+
+def _no_value(spec: Cutoff, text: str, mentions: "list[tuple[int, int, str, str, str | None]]",
+              i: int, reach: int) -> str:
+    """Why ``mentions[i]``, a cutoff named with no value read for it, cannot be used. When its clause
+    has a number that could not be placed ("the mitochondrial cutoff around 15%"), the example uses
+    that number rather than the default. The clause stops at the next cutoff named and after the
+    last value read; a number the reply replaces ("instead of 10%") is not one, nor is a number
+    right after the name of something else ("resolution 0.8")."""
+    start, end = mentions[i][0], mentions[i][1]
+    lo, hi = _clause_bounds(text, start, end)
+    lo = max(lo, reach, mentions[i - 1][1] if i else 0)
+    hi = min(hi, mentions[i + 1][0] if i + 1 < len(mentions) else hi)
+    after = before = None
+    for m in _A_NUMBER.finditer(text, lo, max(lo, hi)):
+        word = re.search(r"([a-z_]+)\W*$", text[lo:m.start()].lower())
+        if _AFTER_CHANGE.search(text, 0, m.start()) or (word and word.group(1) not in _NEAR_VALUE):
+            continue
+        if m.start() >= end:
+            after = after or m.group()
+        else:
+            before = m.group()
+    given = after or before
+    if given:
+        return _range_problem(spec, _number(given), given) or (
+            f"You named {spec.name} ({spec.label}) but its value could not be read from the "
+            f"sentence. If you meant {given}, say “set {spec.name} to {given}”.")
+    return (f"You named {spec.name} ({spec.label}) but not the value to use. Say it as a "
+            f"number, for example “set {spec.name} to {spec.fallback}”.")
 
 
 def _direction(text: str, start: int) -> "str | None":
@@ -145,21 +224,24 @@ def _direction(text: str, start: int) -> "str | None":
     return None
 
 
-def _mentions(text: str) -> "list[tuple[int, int, str, str]]":
-    """``(start, end, setting, kind)`` for every name of a cutoff in the text, in order; ``kind``
-    is "first" (value before the name), "strong", "weak" or "bare". Where two overlap, the earlier
-    and then the longer one is kept."""
-    found: list[tuple[int, int, str, str]] = []
-    for m in _VALUE_FIRST.finditer(text):
-        found.append((m.start(), m.end(), "max_pct_mt", "first"))
+def _mentions(text: str) -> "list[tuple[int, int, str, str, str | None]]":
+    """``(start, end, setting, kind, value)`` for every name of a cutoff in the text, in order;
+    ``kind`` is "first" (the value, given as ``value``, before the name), "strong", "weak" or "bare".
+    A value right after "instead of", "from" or "by" is not put first. Where two overlap, the
+    earlier and then the longer one is kept."""
+    found: list[tuple[int, int, str, str, str | None]] = []
+    for name, pattern in [("max_pct_mt", _VALUE_FIRST), *_VALUE_LINKED.items()]:
+        for m in pattern.finditer(text):
+            if not _AFTER_CHANGE.search(text, 0, m.start()):
+                found.append((m.start(), m.end(), name, "first", m.group("value")))
     for name, spec in CUTOFFS.items():
         for kind, pattern in (("strong", spec.strong), ("weak", spec.weak)):
             for m in re.finditer(pattern, text, re.I):
-                found.append((m.start(), m.end(), name, kind))
+                found.append((m.start(), m.end(), name, kind, None))
     for m in _BARE_MT.finditer(text):
-        found.append((m.start(), m.end(), "max_pct_mt", "bare"))
+        found.append((m.start(), m.end(), "max_pct_mt", "bare", None))
     found.sort(key=lambda f: (f[0], -f[1]))
-    out: list[tuple[int, int, str, str]] = []
+    out: list[tuple[int, int, str, str, str | None]] = []
     for item in found:
         if out and item[0] < out[-1][1]:
             continue
@@ -172,10 +254,15 @@ def read_cutoffs(text: str) -> CutoffReading:
     text = text or ""
     reading = CutoffReading()
     spans: list[tuple[int, int]] = []
-    for start, end, name, kind in _mentions(text):
+    reach = 0       # where the last value read ends: a mention inside it is part of that reading
+                    # ("set min_counts to 1000 as the minimum counts" reads 1000 once)
+    mentions = _mentions(text)
+    for i, (start, end, name, kind, given) in enumerate(mentions):
+        if start < reach:
+            continue
         spec = CUTOFFS[name]
         if kind == "first":
-            value_text, close = _VALUE_FIRST.match(text, start).group("value"), end
+            value_text, close = given, end
         else:
             tail = (_BARE_TAIL if kind == "bare" else _TAIL).match(text, end)
             if tail is None:
@@ -184,15 +271,18 @@ def read_cutoffs(text: str) -> CutoffReading:
                         f"Say the value {spec.name} ({spec.label}) should have, not how much to change it: "
                         f"for example “set {spec.name} to {spec.fallback}”.")))
                 elif kind == "strong":
-                    reading.problems.append((name, (
-                        f"You named {spec.name} ({spec.label}) but not the value to use. Say it as a "
-                        f"number, for example “set {spec.name} to {spec.fallback}”.")))
+                    reading.problems.append((name, _no_value(spec, text, mentions, i, reach)))
                 continue    # a weak or bare name with no value is not about the cutoff
             value_text, close = tail.group("value"), tail.end()
+            if _AFTER_OLD.search(text, 0, start):
+                reach = close
+                continue    # "instead of max_pct_mt = 10, use 15": the value being replaced
         # "min count 10" said of genes ("filter genes with min count 10", "min counts 10 per gene")
         # is a gene filter, not the per-barcode count cutoff.
         if name == "min_counts" and re.search(r"\b(?:genes?|features?)\b", _clause(text, start, close), re.I):
             continue
+        replaced = _REPLACED_TAIL.match(text, close)    # "... to 15% instead of 10%"
+        close = reach = replaced.end() if replaced else close
         spans.append((start, close))
         value = _number(value_text)
         named = text[start:end].lower()

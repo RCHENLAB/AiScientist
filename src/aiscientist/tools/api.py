@@ -52,6 +52,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # Cell Ranger deliveries in an uploaded folder: what they are, and the QC route they imply
     "describe_cellranger_layout": ("aiscientist.tools._lib.cellranger", "describe_cellranger_layout"),
     "merge_cellranger_layouts": ("aiscientist.tools._lib.cellranger", "merge_cellranger_layouts"),
+    "cellranger_directory_sample_names": ("aiscientist.tools._lib.cellranger", "directory_sample_names"),
     "cellranger_matrix_facts": ("aiscientist.tools._lib.cellranger", "matrix_facts"),
     "cellranger_layout_hint": ("aiscientist.tools._lib.cellranger", "cellranger_layout_hint"),
     "profile_cellranger_libraries": ("aiscientist.tools._lib.cellranger", "profile_cellranger_libraries"),

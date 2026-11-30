@@ -17,7 +17,8 @@
 #   2. $ROOT/: app/, config/ and state/ (0700), data/, logs/, skills/releases/, backups/env/, and the
 #      gene sets copied from the production site's data/reference/genesets/;
 #   3. a PostgreSQL role and database aiscientist_staging with a random password (as postgres);
-#   4. config/.env (0600): the production site's settings (HPC3, Slurm, images, models), without
+#   4. config/.env (0600): the production site's settings (HPC3, Slurm, images, models, and the
+#      settings its MCP servers read under their own names, such as LIRICAL_DATA_DIR), without
 #      its credentials, its key service, its email, its shared model job and its folders; then this
 #      site's own: the database, the staging folders, its own folder on HPC3 (<production shared
 #      root>-staging, which must exist on HPC3), no CPU worker node, no self-registration (an admin
@@ -29,6 +30,8 @@
 #   6. <tag>, installed by deploy_release.sh as the service account (venv, migration, start,
 #      /health), the skills release it pins, then the timer: from then on the site installs each new
 #      pre-release within 10 minutes.
+# On a site set up already, config/.env is kept: the check lists each MCP server setting the
+# production site has and it lacks, to add by hand before restarting the site.
 # Nothing of the production site changes: not its unit, root, database, accounts or key service.
 # Its Slurm jobs are named with the prefix stg- (AISCIENTIST_SLURM_JOB_PREFIX), so neither site sees
 # or cancels the other's, and one HPC3 account can be connected to both.
@@ -66,7 +69,7 @@ while [ $# -gt 0 ]; do
     --tag) TAG="$2"; shift ;;
     --apply) MODE=apply ;;
     --remove) MODE=remove ;;
-    -h|--help) sed -n 2,42p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,46p "$0"; exit 0 ;;
     *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
@@ -100,6 +103,10 @@ PROD_JOB_PREFIX="$(prod_env_value SLURM_JOB_PREFIX)"
 SKIP='DATABASE_URL|STATE_DIR|DATA_ROOT|RESULTS_DIR|TEST_SITE_DAYS|INDUCED_SKILLS_DIR|SKILLS_REGISTRY_RELEASES_ROOT|HPC_SHARED_ROOT|SLURM_JOB_PREFIX|KEY_SERVICE.*|SMTP_.*|SHARED_LLM.*|WORKER_NODE|PUBLIC_HTTPS|ALLOW_SELF_REGISTER|ADMIN_.*|SECRET_KEY.*|LLM_KEY_.*|LOCAL_TUNNEL_PORT|OLLAMA_LOCAL_PORT|LOCAL_CORPUS_ROOT|BIOMNI_DATA_PATH'
 # A name that ends in a credential word (..._API_KEY, ..._TOKEN_FILE, ..._PASSWORD); not ..._MAX_TOKENS.
 CREDENTIAL='(KEY|TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIALS?)(_FILE)?'
+# The MCP servers read their settings under their own names, without the AISCIENTIST_ prefix
+# (LIRICAL_DATA_DIR, SCRNA_GENESETS_DIR, LITERATURE_*): the names in the settings_env lists of the
+# release's MCP catalog, which admits no credential (agents/mcp_analysis.py).
+MCP_CATALOG="$PKG/src/aiscientist/agents/mcp_catalog/mcp_servers.json"
 
 [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" -eq 0 ] || die "run as root (sudo bash $0 ...)"
 [ "$MODE" = remove ] || [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] \
@@ -146,9 +153,20 @@ preflight() {
     warn "no gene sets in $PROD_ROOT/data/reference/genesets: enrichment on staging has no libraries"
   fi
   if [ -f "$PROD_ENV" ]; then
-    ok "settings to copy from $PROD_ENV: $(copied_settings | wc -l | tr -d ' ') (credentials and the production site's own left out)"
+    ok "settings to copy from $PROD_ENV: $(copied_settings | wc -l | tr -d ' ') (credentials and the production site's own left out), $(mcp_settings | wc -l | tr -d ' ') of them the MCP servers'"
   else
     bad "$PROD_ENV not found: the staging site copies the production site's HPC3 settings from it"
+  fi
+  [ -n "$(mcp_setting_names)" ] \
+    || bad "no MCP server settings named in $MCP_CATALOG: the staging site would run its MCP servers without their references"
+  if [ -f "$ROOT/config/.env" ] && [ -f "$PROD_ENV" ]; then
+    local line missing=0
+    while IFS= read -r line; do
+      grep -q "^${line%%=*}=" "$ROOT/config/.env" && continue
+      [ "$missing" -gt 0 ] || warn "$ROOT/config/.env lacks MCP server settings the production site has; add them, then restart $UNIT:"
+      warn "  $line"; missing=$((missing + 1))
+    done < <(mcp_settings)
+    [ "$missing" -gt 0 ] || ok "$ROOT/config/.env has the production site's MCP server settings"
   fi
   if [ -n "$HPC_ROOT" ]; then
     ok "HPC3 folder of the staging site: $HPC_ROOT"
@@ -218,6 +236,23 @@ database_url() {
 copied_settings() {
   { grep -E '^AISCIENTIST_[A-Z0-9_]+=' "$PROD_ENV" 2>/dev/null || true; } \
     | { grep -vE "^AISCIENTIST_($SKIP)=" || true; } | { grep -vE "^AISCIENTIST_[A-Z0-9_]*$CREDENTIAL=" || true; }
+  mcp_settings
+}
+
+# The names the release's MCP servers read, one per line: every name in a "settings_env" list of
+# the catalog, the list on one line or across several.
+mcp_setting_names() {
+  [ -f "$MCP_CATALOG" ] || return 0
+  tr '\n' ' ' < "$MCP_CATALOG" | { grep -oE '"settings_env"[[:space:]]*:[[:space:]]*\[[^]]*\]' || true; } \
+    | { grep -oE '"[A-Z][A-Z0-9_]*"' || true; } | tr -d '"' | sort -u
+}
+
+# The production site's settings for its MCP servers: reference data and models on HPC3, the same
+# for both sites.
+mcp_settings() {
+  local names; names="$(mcp_setting_names | paste -sd '|' -)"
+  [ -n "$names" ] || return 0
+  { grep -E "^($names)=" "$PROD_ENV" 2>/dev/null || true; } | { grep -vE "^[A-Z0-9_]*$CREDENTIAL=" || true; }
 }
 
 write_config() {
@@ -237,7 +272,7 @@ write_config() {
 # A separate site: its own database, accounts, folders and session secret (made in state/ on the
 # first start). Settings: configs/aiscientist.example.env.
 #
-# Taken over from the production site's config/.env (HPC3, Slurm, images, models):
+# Taken over from the production site's config/.env (HPC3, Slurm, images, models, MCP servers):
 EOF
       copied_settings
       cat <<EOF

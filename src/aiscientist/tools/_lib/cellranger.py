@@ -150,6 +150,33 @@ def merge_cellranger_layouts(parts: "Iterable[tuple[str, dict[str, Any] | None]]
     }
 
 
+def directory_sample_names(layout: "dict[str, Any] | None") -> "list[str]":
+    """The sample ids :func:`merge_cellranger_layouts` gives ``layout``'s libraries when each folder
+    is named after its own directory, in ``layout["libraries"]`` order: what a reader that is given
+    only the folders' paths calls them. The CellQC MCP server is one: an uploaded folder, kept on the
+    server as ``…/datasets/<uuid>/original``, comes back as the library "original". A library without
+    a ``dir`` keeps its sample id."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for lib in (layout or {}).get("libraries") or []:
+        if not isinstance(lib, dict):
+            continue
+        if lib.get("dir"):
+            d = PurePosixPath(str(lib["dir"]).rstrip("/") or "/")
+            own_dir = d.parent if d.name == "outs" and d.parent != d else d
+            # A library that IS its folder takes the folder's name; one in a subfolder, the subfolder's.
+            base = sample_label(own_dir.name) if lib.get("rel") in (".", "outs") else own_dir.name
+        else:
+            base = str(lib.get("sample") or "")
+        label, k = base, 1
+        while label in seen:
+            k += 1
+            label = f"{base}_{k}"
+        seen.add(label)
+        names.append(label)
+    return names
+
+
 # --- what the matrices hold ------------------------------------------------------------------------
 #
 # Read at upload so that neither the planner nor the Scientist has to find out by hand. Run

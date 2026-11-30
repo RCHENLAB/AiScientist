@@ -189,7 +189,7 @@ production site gets it. It is the same gateway in the same layout, apart in eve
 | Units | `aiscientist.service`, `aiscientist-deploy.timer` | [`aiscientist-staging.service`](systemd/aiscientist-staging.service), [`aiscientist-staging-deploy.timer`](systemd/aiscientist-staging-deploy.timer) |
 | Service account, root | `aiscientist`, `/data/aiscientist` | `aiscientist-staging`, `/data/aiscientist-staging` (the same folders) |
 | Database | PostgreSQL `bioagent` | PostgreSQL `aiscientist_staging` |
-| Settings | `config/.env` | `config/.env`: the production site's HPC3, Slurm, image and model settings, without its credentials, email, key service, shared model job and CPU worker node, plus its own folders and database |
+| Settings | `config/.env` | `config/.env`: the production site's HPC3, Slurm, image and model settings and its MCP servers' settings (`LIRICAL_DATA_DIR`, `SCRNA_GENESETS_DIR`, `LITERATURE_*`, ...), without its credentials, email, key service, shared model job and CPU worker node, plus its own folders and database |
 | Accounts | the users' | the testers', made by an admin in Admin → Users: registration is off, since every account on the host can reach the port |
 | API keys | through the key service | saved in the staging site's own `state/` (`AISCIENTIST_KEYS_SERVICE=none` for its deploys) |
 | HPC3 | the shared root `AISCIENTIST_HPC_SHARED_ROOT`; Slurm jobs without a prefix (`bioagent-vllm-<UCInetID>`, ...) | the same cluster and images; its own shared root `<production's>-staging`, so each site's cleanup keeps only its own sessions; its jobs named `stg-*` (`AISCIENTIST_SLURM_JOB_PREFIX=stg-`) |
@@ -229,6 +229,16 @@ sudo bash aiscientist-<tag>/deploy/setup_staging.sh --tag <tag> --apply   # sets
 sudo bash aiscientist-<tag>/deploy/setup_staging.sh --remove              # stops it; keeps the account, folders and database
 sudo -u aiscientist-staging /data/aiscientist-staging/app/current/.venv/bin/aiscientist-admin create-admin <login>
 ssh <you>@hpc3.rcic.uci.edu 'mkdir -m 2775 <production shared root>-staging'      # once, on HPC3
+```
+
+The settings are copied once, when the site is set up. A setting added to the production site later
+is added to the staging site's `config/.env` by hand, then the site restarted. The check, run from
+the installed release, lists each MCP server setting the production site has and the staging site
+lacks:
+
+```bash
+sudo bash /data/aiscientist-staging/app/current/deploy/setup_staging.sh --tag <the tag it runs>
+sudo systemctl restart aiscientist-staging.service    # after adding them, with no run in progress
 ```
 
 By hand, as its service account:

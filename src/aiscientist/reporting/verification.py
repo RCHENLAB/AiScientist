@@ -525,7 +525,20 @@ def labels_section(art: Path) -> "tuple[list[str], dict]":
     return lines, summary
 
 
-def qc_section(rounds: "list[Any]") -> "tuple[list[str], dict]":
+def _recorded_layout(art: Path) -> "dict | None":
+    """The run's Cell Ranger delivery as its start recorded it, or None."""
+    try:
+        dr = json.loads((art / "data" / "dataset_results.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    layout = dr.get("cellranger_layout") if isinstance(dr, dict) else None
+    return layout if isinstance(layout, dict) else None
+
+
+def qc_section(rounds: "list[Any]", layout: "dict | None" = None) -> "tuple[list[str], dict]":
+    """The QC counts reconciled, per library. ``layout`` (the run's recorded Cell Ranger delivery)
+    names each library as the run does (``qc_summary.named_by_dataset``)."""
+    from .qc_summary import named_by_dataset
     qc = None
     for _, st in _steps(rounds):
         if canonical_tool_name(st.get("tool")) in ("run_cellqc", "run_scanpy_qc") and isinstance(st.get("result"), dict) \
@@ -533,7 +546,7 @@ def qc_section(rounds: "list[Any]") -> "tuple[list[str], dict]":
             qc = (st["tool"], st["result"])
     if qc is None:
         return ["No QC tool result was found, so the QC counts could not be reconciled."], {}
-    tool, r = qc
+    tool, r = qc[0], named_by_dataset(qc[1], layout)
     lines: list[str] = []
     ok = True
     before, after = r.get("cells_before"), r.get("cells_after")
@@ -728,7 +741,7 @@ def build_verification(art: "str | Path", report_md: str, agenda: "list[str] | N
         out.append("The report states no checkable numbers.")
 
     label_lines, label_sum = labels_section(art)
-    qc_lines, qc_sum = qc_section(rounds)
+    qc_lines, qc_sum = qc_section(rounds, _recorded_layout(art))
     step_lines, step_sum = steps_section(list(agenda or []), rounds)
     scope_lines, scope_sum = scope_section(art, lit, discussion=not brief)
     if qc_only:
