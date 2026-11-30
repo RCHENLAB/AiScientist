@@ -15446,7 +15446,7 @@ async def _write_report(conn: "Connection | None", art: Path, result: Any, quest
     # brief one is built by code and never saw the synthesis that carries it).
     from ..agents import own_choices
     report_md = own_choices.add_section(report_md, self_sourced,
-                                        insert=_insert_before_backmatter)
+                                        insert=_insert_before_backmatter, revised=is_revision)
     # Enforce the display policy after every writer/reviewer, including Stop and fallback.
     # Original diagnostic data and optional generated excerpts remain downloadable.
     report_md = _default_qc_display(report_md, art, result, question=question)
@@ -17428,11 +17428,38 @@ def _promote_doc_title(md: str, fallback: str) -> tuple[str, str]:
 
 
 def _report_figures(art: Path) -> list[Path]:
-    """The figures a report may EMBED: the run's PNGs without those too elongated to print
-    (reporting/figure_checks.py). The output index still lists every file."""
+    """The figures a report may EMBED: the run's PNGs and an MCP server's plots, without the
+    workflow schematic and those too elongated to print (reporting/figure_checks.py). The output
+    index still lists every file."""
     from ..reporting.figure_checks import embeddable_figures
 
     return embeddable_figures(art)
+
+
+def _figure_rel(art: Path, figure: Path) -> str:
+    """A figure's path as a report names it, from the run's artifacts folder."""
+    from ..reporting.figure_checks import figure_path
+
+    return figure_path(art, figure)
+
+
+def _index_figures(art: Path) -> list[Path]:
+    """Every figure the Output Files Index lists: what a report may show, strips included."""
+    from ..reporting.figure_checks import report_figure_files
+
+    return report_figure_files(art)
+
+
+# What a dataset profile made before 2026-12 said to the writer at the end of its snRNA hint. A
+# profile is cached with the dataset, so the report takes it off the hint it prints
+# (RCHENLAB/AiScientist#152, item 5: "Protocol check" ended with this instruction).
+_WRITER_INSTRUCTION = re.compile(r"[;.]?\s*state the protocol assumption explicitly in the report\.?\s*$", re.I)
+
+
+def _reader_hint(hint: Any) -> str:
+    """A dataset hint as a reader sees it: the fact, without an instruction to the report's writer."""
+    text = _WRITER_INSTRUCTION.sub(".", str(hint or "").strip())
+    return text.replace("single-NUCLEUS", "single-nucleus")
 
 
 def _check_figure_shapes(art: Path, emit: Any = None) -> str:
@@ -17483,7 +17510,7 @@ def _assemble_report_md(synthesis: str, art: Path) -> str:
         parts.append("\n\n# Figures\n")
         for f in figs:
             caption = f.stem.replace("_", " ").strip().capitalize()
-            parts.append(f"\n**{caption}**\n\n![{caption}](figures/{f.name}){{width=85%}}\n")
+            parts.append(f"\n**{caption}**\n\n![{caption}]({_figure_rel(art, f)}){{width=85%}}\n")
 
     tables = sorted((art / "tables").glob("*.csv")) if (art / "tables").exists() else []
     if tables:
@@ -17652,7 +17679,7 @@ def _report_writer_system(kind: str = "single_cell") -> str:
         "'coloured by …' details. Two different figure files never share one caption.\n"
         "- FIGURE CAPTIONS (required): every embedded figure MUST carry a numbered, descriptive caption "
         "via EXACTLY this form: ![Figure N. <what the panel shows, and what the axes / colours / legend "
-        "represent>](figures/NAME.png) with a path from the provided figure list. Number figures "
+        "represent>](PATH) with PATH exactly as the provided figure list gives it. Number figures "
         "sequentially (Figure 1, Figure 2, …) and refer to them by number in the prose. Do NOT embed a "
         "figure with an empty or one-word caption, and do NOT leave a stray '[Figure N. …]' text line "
         "next to the image. Show the representative figures; the rest stay in the Output Files Index.\n"
@@ -18343,7 +18370,7 @@ def _brief_qc_lines(qc: "dict[str, Any] | None", art: Path) -> "list[str]":
         lines += ["**QC warnings:**", ""] + [f"- {w}" for w in warnings] + [""]
     fig = next((f for f in _report_figures(art) if "qc" in f.name), None)
     if fig is not None:
-        lines += [f"![Per-cell QC metrics after filtering.](figures/{fig.name})", ""]
+        lines += [f"![Per-cell QC metrics after filtering.]({_figure_rel(art, fig)})", ""]
     return lines
 
 
@@ -19150,7 +19177,7 @@ def _dataset_section(art: Path, result: Any = None) -> str:
         if dba.get("depth_imbalance"):
             lines += ["", f"**Depth check.** {dba['depth_imbalance']}"]
         if dba.get("snrna_hint"):
-            lines += ["", f"**Protocol check.** {dba['snrna_hint']}"]
+            lines += ["", f"**Protocol check.** {_reader_hint(dba['snrna_hint'])}"]
 
     # What the QC step actually did to it, from the step's own return value.
     if qc:
@@ -19395,7 +19422,7 @@ def _build_report(synthesis: str, art: Path, complete_fn, question: str, result:
 
     Routed by task kind: a variant-annotation run gets variant Methods/framing (not scanpy) and an
     authoritative-counts block so the model cannot fabricate variant numbers."""
-    figs = sorted((art / "figures").glob("*.png")) if (art / "figures").exists() else []
+    figs = _index_figures(art)
     tables = sorted((art / "tables").glob("*.csv")) if (art / "tables").exists() else []
 
     kind = _report_task_kind(art, result)
@@ -19409,7 +19436,7 @@ def _build_report(synthesis: str, art: Path, complete_fn, question: str, result:
     audit = _ca.render_block(_claim_audit_of(result))
     audit_block = f"{audit}\n\n" if audit else ""
 
-    fig_list = "\n".join(f"- figures/{f.name} — {f.stem.replace('_', ' ').strip()}"
+    fig_list = "\n".join(f"- {_figure_rel(art, f)} — {f.stem.replace('_', ' ').strip()}"
                          for f in _report_figures(art)) or "(none)"
     # Preview the smallest tables first — summary/overview tables tend to be small, while
     # per-cluster dumps are large; cap the count + size so the prompt stays bounded.
@@ -19463,7 +19490,7 @@ def _build_report(synthesis: str, art: Path, complete_fn, question: str, result:
     # requested, so neither can be paraphrased into vagueness, dropped for length, or invented.
     body = _insert_record_sections(body.strip(), _dataset_section(art, result),
                                    _pipeline_section(result))
-    return _append_output_index(_ensure_references(body), figs, tables)
+    return _append_output_index(_ensure_references(body), figs, tables, art)
 
 
 def _correct_manuscript_coverage(body: str, art: Path, result: Any) -> str:
@@ -19788,13 +19815,13 @@ def _ensure_references(body: str) -> str:
     return body.rstrip() + f"\n\n## References\n\n{_REFERENCES_PLACEHOLDER}\n"
 
 
-def _append_output_index(body: str, figs: list[Path], tables: list[Path]) -> str:
+def _append_output_index(body: str, figs: list[Path], tables: list[Path], art: "Path | None" = None) -> str:
     """Append an authoritative Output Files Index so every figure/table is listed even if
     the model referenced only a subset inline."""
     parts = [body, "\n\n# Output Files Index\n"]
     if figs:
-        parts.append("\n**Figures** (`figures/`):\n")
-        parts.extend(f"\n- `figures/{f.name}`" for f in figs)
+        parts.append("\n**Figures**:\n")
+        parts.extend(f"\n- `{f.relative_to(art).as_posix() if art else 'figures/' + f.name}`" for f in figs)
     if tables:
         parts.append("\n\n**Data tables** (`tables/`):\n")
         parts.extend(f"\n- `tables/{t.name}`" for t in tables)
@@ -19846,7 +19873,7 @@ def _tech_report_writer_system(kind: str = "single_cell") -> str:
         "- TABLE rule: format every p-value / adjusted p-value in scientific notation with 2 significant "
         "figures (e.g. 1.6e-18); round scores to integers; keep tables to the most informative rows; "
         "NEVER paste 10+ digit numbers or full-precision floats.\n"
-        "- Reference figures inline as ![caption](figures/NAME.png) using a path from the provided list.\n"
+        "- Reference figures inline as ![caption](PATH) with PATH exactly as the provided list gives it.\n"
         "- Do NOT write an 'Output Files Index' section yourself — it is appended automatically."
     )
 
@@ -20095,9 +20122,9 @@ def _build_technical_report(result: Any, art: Path, complete_fn, question: str,
     ``lit_note`` is the literature module's degradation note (None on the clean remote path):
     when present it tells the writer that reference retrieval fell back / produced nothing, so
     the 'Diagnostics & failures' section records it — while the academic manuscript stays clean."""
-    figs = sorted((art / "figures").glob("*.png")) if (art / "figures").exists() else []
+    figs = _index_figures(art)
     tables = sorted((art / "tables").glob("*.csv")) if (art / "tables").exists() else []
-    fig_list = "\n".join(f"- figures/{f.name} — {f.stem.replace('_', ' ').strip()}"
+    fig_list = "\n".join(f"- {_figure_rel(art, f)} — {f.stem.replace('_', ' ').strip()}"
                          for f in _report_figures(art)) or "(none)"
     preview_tables = sorted((t for t in tables if t.stat().st_size <= 200_000),
                             key=lambda t: t.stat().st_size)[:12]
@@ -20219,7 +20246,7 @@ def _build_technical_report(result: Any, art: Path, complete_fn, question: str,
     audit_section = _claim_audit_section(result, historical=is_revision)
     if audit_section and (is_revision or "## Claim audit" not in body):
         body = f"{body}\n\n{audit_section}"
-    return _append_output_index(body, figs, tables)
+    return _append_output_index(body, figs, tables, art)
 
 
 def _report_review_system(kind: str = "single_cell") -> str:
@@ -20252,7 +20279,7 @@ def _report_review_system(kind: str = "single_cell") -> str:
     "literature-module-populated References section verbatim, per the rule above).\n"
     "- Section numbering: use clean Markdown headings only; remove any manual '1.'/'2.' "
     "prefixes on SECTION headings (Methods step numbering inside the list is fine).\n"
-    "- Figure captions: every ![...](figures/NAME.png) must use a path present in the provided "
+    "- Figure captions: every ![...](PATH) must use a path present in the provided "
     "figure list (fix or drop any that don't resolve) AND carry a numbered descriptive caption — "
     "'Figure N. <what it shows; axes/colours/legend>'. If a figure has an empty or one-word caption, "
     "write a proper one from the surrounding text; do NOT invent data not implied by the draft.\n"
@@ -20343,7 +20370,7 @@ def _review_report(draft_md: str, art: Path, complete_fn, question: str) -> str:
     content, fix numbering, validate figure refs and embed tables, returning clean Markdown.
     Best-effort — returns the original draft if the review fails or comes back degenerate."""
     figs = _report_figures(art)
-    fig_list = "\n".join(f"- figures/{f.name}" for f in figs) or "(none)"
+    fig_list = "\n".join(f"- {_figure_rel(art, f)}" for f in figs) or "(none)"
     try:
         reviewed = _role_call(complete_fn, [
             {"role": "system", "content": _report_review_system(_report_task_kind(art))},

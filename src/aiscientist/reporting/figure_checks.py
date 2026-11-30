@@ -12,6 +12,13 @@ decided here, by arithmetic, before a report is written or rendered:
 
 The file itself stays in ``figures/`` and in the report's output index: only the embedding is
 refused. PNG only — every figure the analysis tools and the schematic renderer write is one.
+
+Which figures a report may embed at all (``report_figure_files``): the run's ``figures/*.png``, and
+the plots an MCP server writes in a folder of its own (the Atlas server's ``gene_expression/<query>/``,
+under ``extra/`` once the run is filed), named by their path in the run's folder. Not the workflow
+schematic: the run's download leaves it out, so a report that showed it as Figure 1 pointed at
+nothing there, while the plots the question asked for were never offered (RCHENLAB/AiScientist#152,
+item 5).
 """
 
 from __future__ import annotations
@@ -54,19 +61,42 @@ def aspect_text(width: float, height: float) -> str:
     return f"{width / height:.1f}:1" if width >= height else f"1:{height / width:.1f}"
 
 
+# The workflow schematic (tools/_lib/schematics.py, ``basename="workflow"``): not a result, and not in
+# the run's download (reporting/report_folder.py WORKFLOW_NAMES).
+WORKFLOW_STEM = "workflow"
+# Folders where an MCP server leaves the plots it drew, from the run's artifacts folder.
+SERVER_FIGURE_GLOBS = ("gene_expression/*/*.png", "extra/gene_expression/*/*.png")
+
+
+def report_figure_files(art: Path) -> list[Path]:
+    """Every figure of the run a report may show or list: ``figures/*.png`` but the workflow
+    schematic, then the plots an MCP server drew in its own folder."""
+    root = Path(art)
+    figs = root / "figures"
+    found = [f for f in sorted(figs.glob("*.png")) if f.stem != WORKFLOW_STEM] if figs.is_dir() else []
+    for pattern in SERVER_FIGURE_GLOBS:
+        found += [f for f in sorted(root.glob(pattern)) if f.is_file() and not f.is_symlink()]
+    return found
+
+
+def figure_path(art: Path, figure: Path) -> str:
+    """How a report names ``figure``: its path from the run's artifacts folder (``figures/x.png``,
+    ``extra/gene_expression/<query>/violin.png``)."""
+    return Path(figure).relative_to(Path(art)).as_posix()
+
+
 def _figure_files(art: Path) -> list[Path]:
-    figs = Path(art) / "figures"
-    return sorted(figs.glob("*.png")) if figs.is_dir() else []
+    return report_figure_files(art)
 
 
 def strip_figures(art: Path) -> list[dict[str, Any]]:
     """The run's figures that are too elongated to print: ``{figure, width, height, aspect}``,
-    with ``figure`` relative to the artifacts folder (``figures/workflow.png``)."""
+    with ``figure`` relative to the artifacts folder (``figures/umap.png``)."""
     found: list[dict[str, Any]] = []
     for f in _figure_files(art):
         size = png_size(f)
         if size and is_strip(*size):
-            found.append({"figure": f"figures/{f.name}", "width": size[0], "height": size[1],
+            found.append({"figure": figure_path(art, f), "width": size[0], "height": size[1],
                           "aspect": aspect_text(*size)})
     return found
 
@@ -149,7 +179,7 @@ def write_note(art: Path, strips: list[dict[str, Any]]) -> Path | None:
         return None
     body = (
         "# Figure checks\n\n"
-        f"Checked before the reports were written: the pixel size of every `figures/*.png`. "
+        "Checked before the reports were written: the pixel size of every figure a report may embed. "
         f"A figure longer than {MAX_ASPECT:g} times its short side would print as a strip "
         "(scaled to the width of a page it is under 2 cm tall), so it was not offered to the report "
         "writers, and an embed of it is removed before rendering. The files are unchanged.\n\n"

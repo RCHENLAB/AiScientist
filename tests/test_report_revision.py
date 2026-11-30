@@ -75,20 +75,25 @@ def test_hydration_preserves_false_evidence_and_downgrades_stale_claim_only_in_c
     assert len(evidence["full_results"][0]["sha256"]) == 64
 
 
-def test_report_only_footer_identifies_original_planner_errors_as_historical(tmp_path):
+def test_report_only_footer_says_the_planners_choices_were_not_checked_again(tmp_path):
     from aiscientist.agents import own_choices
     art, state = seed(tmp_path)
     old = "The parameter ambient_compare is not declared. ORA and GSEA both used top100 genes."
     state["self_sourced"] = old
     before = copy.deepcopy(state)
     view, _ = rr.hydrate(art, state, "Correct the parameter and GSEA descriptions")
-    # The real deterministic footer runs after model review; an instruction to
-    # the writer alone cannot prevent it from repeating the old statement.
-    final = own_choices.add_section("# Revised report\n\nGSEA used1502 genes.", view["self_sourced"])
-    assert "HISTORICAL PLANNER STATEMENT" in final
-    assert "not a verified description of the executed analysis" in final
-    assert final.index("HISTORICAL PLANNER STATEMENT") < final.index(old)
-    assert old in final and state == before
+    # The real deterministic footer runs after model review; an instruction to the writer alone
+    # cannot prevent it from repeating the old statement, so the section itself says what holds.
+    final = own_choices.add_section("# Revised report\n\nGSEA used1502 genes.", view["self_sourced"],
+                                    revised=True)
+    assert "This revision of the report did not check them again" in final
+    assert "the Methods and Results describe what ran" in final
+    assert final.index("did not check them again") < final.index(old)
+    # No note to the writer reaches the reader (RCHENLAB/AiScientist#152, item 5).
+    assert "HISTORICAL PLANNER STATEMENT" not in final and "retained only as historical evidence" not in final
+    assert old in final and state == before and view["self_sourced"] == old
+    plain = own_choices.add_section("# Report", old)
+    assert "did not check them again" not in plain and old in plain
 
 
 @pytest.mark.parametrize("disclosure", [None, "", "none — all choices came from the request"])
@@ -118,6 +123,23 @@ def test_cross_conversation_or_empty_source_refused(tmp_path):
     (art / "process/run_state.json").write_text(json.dumps(state))
     with pytest.raises(ValueError, match="no accepted"):
         rr.load_target(tmp_path, RID, "chat1")
+
+
+def test_the_report_step_names_where_it_comes_from(tmp_path, monkeypatch):
+    """RCHENLAB/AiScientist#151, item 6: the plan cards said "write_report / Unknown provider / version
+    unknown". The step is the gateway's report writer at the running release, also after an edit."""
+    from aiscientist.agents import provenance
+    monkeypatch.setattr(provenance, "release_version", lambda: {"tag": "v9.9.9rc1"})
+    art, _ = seed(tmp_path)
+    folder = rr.create(art, RID, "chat1", "Correct report")
+    identity = {"tool": "write_report", "provider": "local", "server": "aiscientist-gateway", "version": "v9.9.9rc1"}
+    assert rr.prompt(folder)["plan"]["steps"][0]["tools"] == [identity]
+    rr.decide(folder, "revise", feedback="Keep the negative evidence")
+    assert rr.prompt(folder)["plan"]["steps"][0]["tools"] == [identity]
+    # An edit cannot name another provider: the identity is set again, not read from the plan.
+    edited = rr.prompt(folder)["plan"]["yaml"].replace("aiscientist-gateway", "elsewhere")
+    rr.decide(folder, "edit", plan_yaml=edited)
+    assert rr.prompt(folder)["plan"]["steps"][0]["tools"] == [identity]
 
 
 def test_review_can_change_instructions_but_cannot_add_scientific_execution(tmp_path):
@@ -274,8 +296,9 @@ def test_existing_report_worker_receives_accepted_artifact_view_without_rewritin
     assert received[0][1].accepted_steps == 1 and len(received[0][1].rounds) == 1
     assert received[0][3]["qc_report"] is False
     assert received[0][3]["is_revision"] is True
-    assert received[0][3]["self_sourced"].startswith("HISTORICAL PLANNER STATEMENT")
-    assert state["self_sourced"] in received[0][3]["self_sourced"]
+    # The planner's statement goes to the writer as it was; the report marks it as not checked again
+    # (own_choices.section(revised=True)), with no note addressed to the writer in it.
+    assert received[0][3]["self_sourced"] == state["self_sourced"]
     assert (art / "process/run_state.json").read_bytes() == original
     assert json.loads((folder / "grounding.json").read_text())["scientific_calls"] == 0
     assert json.loads((art / "process/report_job.json").read_text())["state"] == "done"

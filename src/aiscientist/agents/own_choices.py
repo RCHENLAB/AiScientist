@@ -44,22 +44,29 @@ def writer_note(text: str) -> str:
         "copy it as a section of your own.\n")
 
 
-def section(text: str) -> str:
-    """The section quoting the disclosure; ``''`` when there is nothing to disclose."""
+def section(text: str, *, revised: bool = False) -> str:
+    """The section quoting the disclosure; ``''`` when there is nothing to disclose. ``revised``: the
+    report is a revision of a finished run's report, which reads the run's results again but not the
+    plan's choices, so the section says that the Methods and Results hold where the two differ."""
     body = disclosed(text)
     if not body:
         return ""
-    return (f"{HEADING}\n\n"
-            "Before any step ran, the plan recorded these decisions as its own judgement, not taken "
-            "from a protocol, a published source or the request:\n\n"
-            f"> {body}\n")
+    intro = ("Before any step ran, the plan recorded these decisions as its own judgement, not taken "
+             "from a protocol, a published source or the request:")
+    if revised:
+        intro = ("Before the run's first step, the plan recorded these decisions as its own judgement, "
+                 "not taken from a protocol, a published source or the request. This revision of the "
+                 "report did not check them again: where they differ from the Methods and Results "
+                 "above, the Methods and Results describe what ran.")
+    return f"{HEADING}\n\n{intro}\n\n> {body}\n"
 
 
-def add_section(md: str, text: str, insert: "Callable[[str, str], str] | None" = None) -> str:
+def add_section(md: str, text: str, insert: "Callable[[str, str], str] | None" = None, *,
+                revised: bool = False) -> str:
     """``md`` with the disclosure section, once: appended, or placed by ``insert(md, section)``.
     A text that already carries the heading (a writer that copied it from the answer) is left as
     it is."""
-    block = section(text)
+    block = section(text, revised=revised)
     if not block or HEADING in (md or ""):
         return md
     if insert is not None:

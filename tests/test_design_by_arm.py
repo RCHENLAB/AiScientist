@@ -106,7 +106,29 @@ def test_snrna_hint_from_nuclear_fraction():
             "majorclass": {"n": 2, "values": ["Rod", "MG"]}}
     out = _design_by_arm(obs, cats, n)
     assert out and "snrna_hint" in out
-    assert "single-NUCLEUS" in out["snrna_hint"] and "1-5%" in out["snrna_hint"]
+    assert "single-nucleus" in out["snrna_hint"] and "1-5%" in out["snrna_hint"]
+    # The hint is printed in the report as it is: it states the fact, never an instruction to the
+    # writer (RCHENLAB/AiScientist#152, item 5).
+    assert "in the report" not in out["snrna_hint"]
+
+
+def test_the_protocol_check_in_the_report_has_no_note_to_the_writer(tmp_path):
+    """A profile cached before the change still ends its hint with the writer's instruction."""
+    import json
+    from types import SimpleNamespace
+    from aiscientist.gateway.app import _dataset_section
+    (tmp_path / "data").mkdir()
+    old = ("a `nuclear_fraction` column is present and median mitochondrial content is low (1.4%) — this "
+           "is likely single-NUCLEUS (snRNA-seq) data. For nuclei the mitochondrial QC threshold should "
+           "be 1-5%, not the 10% single-cell default; state the protocol assumption explicitly in the report.")
+    dr = {"dataset_path": "/u/x.h5ad", "cells": 80, "genes": 50, "dataset_kind": "h5ad_single_cell",
+          "design_by_arm": {"condition_column": "sampleid", "cells_by_arm": {"KO": 40, "WT": 40},
+                            "snrna_hint": old}}
+    (tmp_path / "data" / "dataset_results.json").write_text(json.dumps(dr))
+    out = _dataset_section(tmp_path, SimpleNamespace(rounds=[]))
+    line = next(ln for ln in out.splitlines() if ln.startswith("**Protocol check.**"))
+    assert line.endswith("not the 10% single-cell default.")
+    assert "in the report" not in line and "single-nucleus (snRNA-seq)" in line
 
 
 def test_no_snrna_hint_without_the_column():

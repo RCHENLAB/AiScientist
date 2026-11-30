@@ -3540,7 +3540,10 @@ class ResearchLab:
                              "without saying, per cell type, which direction ran with the "
                              "gradient and which against it.")
             if dba.get("snrna_hint"):
-                parts.append("⚠ PROTOCOL: " + str(dba["snrna_hint"]))
+                # The hint states the fact (it is printed in the report as it is); what to do with
+                # it is said here, to the planner only.
+                parts.append("⚠ PROTOCOL: " + str(dba["snrna_hint"])
+                             + " State the protocol assumption explicitly in the report.")
             lines.append(" ".join(parts))
         # Loudly flag PRE-EXISTING cell-type annotation columns. The most common failure is the PI
         # de-novo clustering (leiden) and running DE/enrichment on numeric cluster labels while the

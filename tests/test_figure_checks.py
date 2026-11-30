@@ -34,7 +34,8 @@ def art(tmp_path) -> Path:
     art = tmp_path / "runs" / "tester" / "r1" / "artifacts"
     figs = art / "figures"
     figs.mkdir(parents=True)
-    (figs / "workflow.png").write_bytes(_png(14312, 342))
+    (figs / "pathway_track.png").write_bytes(_png(14312, 342))
+    (figs / "workflow.png").write_bytes(_png(800, 600))    # the schematic: never offered
     (figs / "ladder.png").write_bytes(_png(300, 2700))
     (figs / "umap.png").write_bytes(_png(1600, 1200))
     (figs / "violin_qc.png").write_bytes(_png(2045, 414))          # 4.9:1, wide but printable
@@ -62,8 +63,8 @@ def test_the_limit_is_eight_to_one_either_way():
 
 def test_strips_are_found_and_the_rest_stays_embeddable(art):
     strips = fc.strip_figures(art)
-    assert [s["figure"] for s in strips] == ["figures/ladder.png", "figures/workflow.png"]
-    assert strips[1] == {"figure": "figures/workflow.png", "width": 14312, "height": 342,
+    assert [s["figure"] for s in strips] == ["figures/ladder.png", "figures/pathway_track.png"]
+    assert strips[1] == {"figure": "figures/pathway_track.png", "width": 14312, "height": 342,
                          "aspect": "41.8:1"}
     # A file whose size cannot be read is kept: the check refuses only what it has measured.
     assert [f.name for f in fc.embeddable_figures(art)] == ["broken.png", "umap.png", "violin_qc.png"]
@@ -76,8 +77,8 @@ def test_an_embed_of_a_strip_is_removed_and_nothing_else(art, tmp_path):
     md = (
         "## Results\n\n"
         "![Figure 1. UMAP of the retained cells (n = 16,750).](figures/umap.png)\n\n"
-        "The workflow is summarised in Figure 2.\n\n"
-        "![Figure 2. Workflow diagram for the CellQC run.](figures/workflow.png)\n\n"
+        "The pathway track is in Figure 2.\n\n"
+        "![Figure 2. Pathway track of the CellQC run.](figures/pathway_track.png)\n\n"
         "![Tall one, cells [n = 5] and a \\] bracket](figures/ladder.png){width=85%}\n\n"
         "![QC violins](figures/violin_qc.png)\n\n"
         "![Not ours](../../../../outside.png) ![Remote](https://example.org/strip.png)\n\n"
@@ -85,10 +86,10 @@ def test_an_embed_of_a_strip_is_removed_and_nothing_else(art, tmp_path):
         "## Discussion\n\nText.\n"
     )
     out, removed = fc.remove_strip_embeds(md, art)
-    assert removed == ["figures/workflow.png", "figures/ladder.png"]
-    assert "workflow.png" not in out and "ladder.png" not in out and "{width=85%}" not in out
+    assert removed == ["figures/pathway_track.png", "figures/ladder.png"]
+    assert "pathway_track.png" not in out and "ladder.png" not in out and "{width=85%}" not in out
     for kept in ("figures/umap.png", "figures/violin_qc.png", "outside.png", "example.org/strip.png",
-                 "figures/none.png", "figures/broken.png", "summarised in Figure 2", "## Discussion"):
+                 "figures/none.png", "figures/broken.png", "is in Figure 2", "## Discussion"):
         assert kept in out
     assert "\n\n\n" not in out                                        # no hole where an embed was
     # Nothing to remove: the text comes back as it went in.
@@ -102,7 +103,7 @@ def test_the_note_is_written_and_a_stale_one_is_removed(art):
     note = fc.write_note(art, strips)
     assert note == art / "process" / "figure_checks.md"
     text = note.read_text(encoding="utf-8")
-    assert "| `figures/workflow.png` | 14,312 x 342 | 41.8:1 | left out of the reports |" in text
+    assert "| `figures/pathway_track.png` | 14,312 x 342 | 41.8:1 | left out of the reports |" in text
     assert "figures/ladder.png" in text and "umap.png" not in text
     # The same run rendered again after its figure was fixed: the old note must not stay behind.
     assert fc.write_note(art, []) is None and not note.exists()
@@ -112,7 +113,7 @@ def test_the_note_is_written_and_a_stale_one_is_removed(art):
 def test_the_technical_report_gets_a_diagnostics_block(art):
     block = fc.diagnostics_block(fc.strip_figures(art))
     assert block.startswith("### Figures left out of the reports")
-    assert "| `figures/workflow.png` | 14,312 x 342 | 41.8:1 |" in block
+    assert "| `figures/pathway_track.png` | 14,312 x 342 | 41.8:1 |" in block
     assert fc.diagnostics_block([]) == ""
 
 
@@ -129,14 +130,14 @@ def _emits():
 def test_the_run_records_what_it_left_out(art):
     seen, emit = _emits()
     diag = gw._check_figure_shapes(art, emit)
-    assert "figures/workflow.png" in diag and "figures/ladder.png" in diag
+    assert "figures/pathway_track.png" in diag and "figures/ladder.png" in diag
     assert (art / "process" / "figure_checks.md").exists()
     assert len(seen) == 1 and seen[0][0] == "warning"
-    assert "2 figure(s) left out of the reports" in seen[0][1] and "figures/workflow.png (41.8:1)" in seen[0][1]
+    assert "2 figure(s) left out of the reports" in seen[0][1] and "figures/pathway_track.png (41.8:1)" in seen[0][1]
 
 
 def test_a_run_with_printable_figures_says_nothing(art):
-    (art / "figures" / "workflow.png").write_bytes(_png(503, 676))
+    (art / "figures" / "pathway_track.png").write_bytes(_png(503, 676))
     (art / "figures" / "ladder.png").unlink()
     seen, emit = _emits()
     assert gw._check_figure_shapes(art, emit) == "" and seen == []
@@ -155,27 +156,57 @@ def test_the_writers_are_offered_the_printable_figures_only(art, monkeypatch):
     report = gw._build_report("QC kept 16,750 of 18,681 barcodes.", art, writer, "Run QC.")
     offered = prompts[0].split("Figures available")[1].split("Data-table previews")[0]
     assert "figures/umap.png" in offered and "figures/violin_qc.png" in offered
-    assert "workflow.png" not in offered and "ladder.png" not in offered
+    assert "pathway_track.png" not in offered and "ladder.png" not in offered
+    assert "workflow.png" not in offered, "the workflow schematic is never offered as a figure"
     # The file is still part of the run: the output index lists every figure.
     index = report.split("# Output Files Index")[1]
-    assert "`figures/workflow.png`" in index and "`figures/umap.png`" in index
+    assert "`figures/pathway_track.png`" in index and "`figures/umap.png`" in index
+    assert "workflow.png" not in index, "the schematic is not in the download, so not in the index"
 
     review_prompts: list[str] = []
     gw._review_report("draft", art, lambda m: review_prompts.append(m[-1]["content"]) or "draft", "Run QC.")
-    assert "figures/umap.png" in review_prompts[0] and "workflow.png" not in review_prompts[0]
+    assert "figures/umap.png" in review_prompts[0] and "pathway_track.png" not in review_prompts[0]
 
 
 def test_the_fallback_gallery_skips_a_strip(art):
     md = gw._assemble_report_md("Synthesis.", art)
-    assert "](figures/umap.png)" in md and "workflow.png" not in md and "ladder.png" not in md
+    assert "](figures/umap.png)" in md and "pathway_track.png" not in md and "ladder.png" not in md
+    assert "workflow.png" not in md
 
 
 def test_the_last_check_before_rendering_removes_the_embed(art):
     seen, emit = _emits()
-    md = "Text.\n\n![Figure 2. Workflow diagram.](figures/workflow.png)\n\n![Figure 1. UMAP.](figures/umap.png)\n"
+    md = "Text.\n\n![Figure 2. Pathway track.](figures/pathway_track.png)\n\n![Figure 1. UMAP.](figures/umap.png)\n"
     out = gw._drop_strip_embeds(md, art, emit, "report")
-    assert "workflow.png" not in out and "](figures/umap.png)" in out
+    assert "pathway_track.png" not in out and "](figures/umap.png)" in out
     assert seen == [("warning", "Removed 1 figure embed(s) from the report — too elongated to print: "
-                                "figures/workflow.png.")]
+                                "figures/pathway_track.png.")]
     seen.clear()
     assert gw._drop_strip_embeds(out, art, emit, "report") == out and seen == []
+
+
+def test_a_servers_plots_are_offered_by_their_path(art):
+    """The Atlas server draws its plots in gene_expression/<query>/, filed under extra/ once the run
+    ends. The report writers were offered figures/*.png only, so the violin plot a question asked for
+    was never embedded, while the workflow schematic was its Figure 1 (RCHENLAB/AiScientist#152)."""
+    for folder in ("gene_expression/Lens__CRYAA", "extra/gene_expression/Lens__CRYAB"):
+        (art / folder).mkdir(parents=True)
+        (art / folder / "violin.png").write_bytes(_png(1200, 900))
+    offered = [fc.figure_path(art, f) for f in gw._report_figures(art)]
+    assert offered[-2:] == ["gene_expression/Lens__CRYAA/violin.png", "extra/gene_expression/Lens__CRYAB/violin.png"]
+    assert not any(p.endswith("workflow.png") for p in offered)
+
+    prompts: list[str] = []
+
+    def writer(messages):
+        prompts.append(messages[-1]["content"])
+        return "# Title\n\n## Abstract\n\nText.\n\n![Figure 1. Violin.](gene_expression/Lens__CRYAA/violin.png)\n"
+
+    report = gw._build_report("CRYAA is highest in lens fibre cells.", art, writer, "Show CRYAA by cell type.")
+    listed = prompts[0].split("Figures available")[1].split("Data-table previews")[0]
+    assert "- gene_expression/Lens__CRYAA/violin.png" in listed
+    assert "- extra/gene_expression/Lens__CRYAB/violin.png" in listed
+    index = report.split("# Output Files Index")[1]
+    assert "`extra/gene_expression/Lens__CRYAB/violin.png`" in index and "`figures/umap.png`" in index
+    assert "](gene_expression/Lens__CRYAA/violin.png)" in gw._assemble_report_md("Synthesis.", art)
+

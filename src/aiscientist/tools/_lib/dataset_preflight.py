@@ -459,9 +459,8 @@ def _design_by_arm(obs: Any, cats: dict[str, Any], n_cells: int) -> "dict[str, A
             out["snrna_hint"] = (
                 "a `nuclear_fraction` column is present"
                 + (f" and median mitochondrial content is low ({mt_med:.1f}%)" if mt_med is not None else "")
-                + " — this is likely single-NUCLEUS (snRNA-seq) data. For nuclei the mitochondrial "
-                "QC threshold should be 1-5%, not the 10% single-cell default; state the protocol "
-                "assumption explicitly in the report.")
+                + " — this is likely single-nucleus (snRNA-seq) data. For nuclei the mitochondrial "
+                "QC threshold should be 1-5%, not the 10% single-cell default.")
     return out
 
 

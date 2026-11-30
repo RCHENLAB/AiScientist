@@ -6,13 +6,14 @@ import hashlib
 import json
 import re
 import shutil
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from ..agents.plan_doc import PlanDoc, PlanStep, parse_plan_yaml
+from ..agents.provenance import report_tool_identity
 from ..agents.mcp_result_summary import project_result
-from ..agents import own_choices
 from . import saved_plans
 
 _ID = re.compile(r"[a-f0-9]{12}\Z")
@@ -56,10 +57,18 @@ def _write_record(folder: Path, record: dict) -> None:
     saved_plans._write(folder / "revision.json", json.dumps(record, indent=2, ensure_ascii=False))
 
 
+def _with_identity(doc: PlanDoc) -> PlanDoc:
+    """The report step names where it comes from: the gateway's own report writer and the running
+    release, as a lab plan's write_report step does (``ResearchLab._resolve_plan_provenance``). Set
+    here every time, never read from an edited plan. Without it the plan cards said "Unknown provider
+    / version unknown" (RCHENLAB/AiScientist#151, item 6)."""
+    return PlanDoc(doc.request, tuple(replace(s, tools=(report_tool_identity(),)) for s in doc.steps))
+
+
 def _document(record: dict) -> str:
-    return PlanDoc(record["instructions"], (PlanStep(
+    return _with_identity(PlanDoc(record["instructions"], (PlanStep(
         id="report", text="Revise this run's report from its existing accepted results. " + record["instructions"],
-        tool="write_report", settings={"run_id": record["run_id"]}),)).to_yaml()
+        tool="write_report", settings={"run_id": record["run_id"]}),))).to_yaml()
 
 
 def create(art: Path, run_id: str, conversation_id: str | None, instructions: str) -> Path:
@@ -118,7 +127,7 @@ def decide(folder: Path, action: str, *, feedback: str = "", plan_yaml: str = ""
                 document = _document(record)
             else:
                 record["instructions"] = doc.steps[0].text[:20_000]
-                document = doc.to_yaml()
+                document = _with_identity(doc).to_yaml()
             saved_plans.save(folder, document, source="edit" if action == "edit" else "reply")
         elif action in {"approve", "cancel"}:
             record["state"] = "approved" if action == "approve" else "cancelled"
@@ -242,15 +251,9 @@ def hydrate(art: Path, state: dict, instructions: str) -> tuple[dict, dict]:
     if not has_accepted_results(state):
         raise ValueError("A report revision requires accepted results")
     view = copy.deepcopy(state)
-    disclosure = str(view.get("self_sourced") or "")
-    if own_choices.disclosed(disclosure):
-        # The report writer appends this field after model review. Keep the old
-        # statement for audit without presenting its unverified claims as facts.
-        view["self_sourced"] = (
-            "HISTORICAL PLANNER STATEMENT — retained only as historical evidence. "
-            "It may contain errors and is not a verified description of the executed analysis. "
-            "Use the accepted tool results and corrections in this revised report for execution facts. "
-            "Original statement: " + disclosure)
+    # The plan's own choices stay as the planner wrote them: the report quotes them under a heading
+    # that says this revision did not check them again (``own_choices.section(..., revised=True)``),
+    # never as an internal note to the writer (RCHENLAB/AiScientist#152, item 5).
     evidence = []
     synthesis = []
     refreshed_steps = set()
