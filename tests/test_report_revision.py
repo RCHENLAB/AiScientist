@@ -637,3 +637,53 @@ def test_explicit_null_owner_cannot_fall_back_to_valid_legacy_manifest(tmp_path)
     (art / "mcp/.compatibility.json").write_text(json.dumps({"evidence": {name: None}}))
     with pytest.raises(ValueError, match="owner differs"):
         rr.hydrate(art, state, "Correct report")
+
+
+# --- an analysis and its report in one request (RCHENLAB/AiScientist#152, item 5) -------------------
+
+ANALYSIS_THEN_REPORT = ("Show the expression of CRYAA and CRYAB by cell type as a dot plot. Then write a "
+                        "written report of the result as PDF. Use only the Atlas tools and write_report")
+
+
+@pytest.mark.parametrize("question", [
+    "Revise only the report", f"Revise only report for run {RID}", "Only rewrite the summary",
+    "Just fix the written report", "Correct the report only", "只修改报告", "仅报告"])
+def test_a_request_for_the_report_alone_is_read_as_report_only(question):
+    assert gw._REPORT_ONLY.search(question)
+
+
+@pytest.mark.parametrize("question", [
+    ANALYSIS_THEN_REPORT, "Plot CRYAA. Then write a report of only the significant genes",
+    "Run QC, then write_report only after the plot", "只用 Atlas 工具，然后写一份报告",
+    # "just" or "only" before "report" used as a verb, or before the summary an analysis should give.
+    "Find marker genes for cluster 3 and just report the top 10",
+    "Cluster the cells and give me just the summary",
+    "Run DE between KO and WT and only report genes with padj < 0.05"])
+def test_an_analysis_that_ends_in_a_report_is_not_report_only(question):
+    assert not gw._REPORT_ONLY.search(question)
+
+
+def test_analysis_and_report_with_no_earlier_run_is_planned_as_a_new_run(tmp_path, monkeypatch):
+    conn, messages = connection(tmp_path, monkeypatch)       # no run in this conversation
+    req = gw.LabRequest(connection_id="conn", conversation_id="chat1", question=ANALYSIS_THEN_REPORT)
+    assert not asyncio.run(gw._maybe_report_revision(conn, req))
+    assert messages == []
+
+
+def test_analysis_and_report_after_an_earlier_run_follows_the_classifier(tmp_path, monkeypatch):
+    seed(tmp_path)
+    conn, messages = connection(tmp_path, monkeypatch)
+    monkeypatch.setattr(gw, "_model_ready", lambda _: True)
+    monkeypatch.setattr(gw, "_lab_llm", lambda _: (lambda _: json.dumps({
+        "intent": "new_study", "confidence": 0.9, "reason": "asks for a new plot"}),))
+    req = gw.LabRequest(connection_id="conn", conversation_id="chat1", question=ANALYSIS_THEN_REPORT)
+    assert not asyncio.run(gw._maybe_report_revision(conn, req))
+    assert messages == []
+
+
+def test_a_refused_report_only_request_opens_its_own_turn_in_the_chat(tmp_path, monkeypatch):
+    conn, messages = connection(tmp_path, monkeypatch)       # no run to revise
+    req = gw.LabRequest(connection_id="conn", conversation_id="chat1", question="Revise only the report")
+    assert asyncio.run(gw._maybe_report_revision(conn, req))
+    assert [m["type"] for m in messages] == ["chat_start", "chat_error"]
+    assert "No accepted source run" in messages[1]["message"]

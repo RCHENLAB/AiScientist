@@ -233,12 +233,12 @@ the reason logged, and the skill still loads as guidance.
 
 ### The pinned registry release
 
-`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.11`,
+`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.12`,
 the published migration release paired with the seven analysis MCP image pins.
 A branch name such as `main`
 is refused. The config also lists the tiers to load (`core`, `verified` and `community`)
 and the releases root. Community remains enabled using the existing tier mechanism:
-`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.11 and is not promoted
+`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.12 and is not promoted
 locally. Each key has an `AISCIENTIST_SKILLS_REGISTRY_<KEY>` override.
 Updating skills means changing the tag and installing the release.
 
@@ -260,8 +260,8 @@ The folder is outside git (`.gitignore`), and an app release never ships or dele
 server `deploy/deploy_skills.sh` installs it; a development checkout that needs skills downloads it:
 
 ```bash
-gh release download v0.2.11 -R lijinbio/aiscientist-skills -D skills/releases/0.2.11
-(cd skills/releases/0.2.11 && sha256sum -c SHA256SUMS)   # leave the zip packed
+gh release download v0.2.12 -R lijinbio/aiscientist-skills -D skills/releases/0.2.12
+(cd skills/releases/0.2.12 && sha256sum -c SHA256SUMS)   # leave the zip packed
 ```
 
 The loader checks `SHA256SUMS` against `catalog.json`, the bundle or every skill zip, and every
@@ -443,8 +443,8 @@ cannot run.
 
 ## Atlas expression MCP bridge
 
-The v0.2.11 bundle SHA-256 is
-`a36bdcbf70dd030da4cf7a0015cd78c5b2ca257dabdc4cc5176ac4d4eee08266`.
+The v0.2.12 bundle SHA-256 is
+`ad6dbd08803a64cc7a02d0bb31d49440cdb9735f2468c6ccb101814a040e922c`.
 Install the three release assets and verify `SHA256SUMS` as above. The loader
 continues to verify the entire release before exposing skills; no analysis code
 or unverified copy of the skill is bundled into AiScientist.
@@ -534,7 +534,7 @@ path. The collector also saves
 for other oversized responses. Stdout stays below the executor's 20,000-character
 limit and is removed from the parsed tool response.
 
-The Atlas schemas are the MCP `tools/list` of its pinned 0.0.3 release. The analysis
+The Atlas schemas are the MCP `tools/list` of its pinned 0.0.4 release. The analysis
 adapter additionally supports the seven migrated domains, including scGPT GPU jobs
 and contained CPU execution for native `inprocess` declarations. Model-backed tools
 use the selected session model through the guarded gateway relay; provider credentials

@@ -198,6 +198,13 @@ def parse_reading(raw: str, reply: str) -> "ReplyReading | None":
         if kind not in REPLY_KINDS:
             return None
         parts.append(ReplyPart(kind, said or reply.strip()))
+    # "Look for the datasets again and write them into the plan", read whole as a look-up: what it
+    # asks to write into the plan is a change too, as the word lists read it. Without it the look-up
+    # only lists the datasets and the plan comes back unchanged.
+    if not any(p.kind == "change" for p in parts):
+        into_plan = [p.text for p in parts if p.kind == "lookup" and _has(p.text, _INTO_PLAN)]
+        if into_plan:
+            parts.append(ReplyPart("change", " ".join(into_plan)))
     return ReplyReading(tuple(parts), "model")
 
 

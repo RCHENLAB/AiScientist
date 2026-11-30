@@ -18,6 +18,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
+from .mcp_descriptions import sent_description
 from .tool_schema import MCPInputSchema, REPORT_TOOL, TOOL_NAME
 
 DEFAULT_CONFIG = Path(__file__).with_name("mcp_catalog") / "mcp_servers.json"
@@ -432,8 +433,13 @@ def build_mcp_tools(executor: Any, environment_tool: Any, *, existing_names=(),
                 count_call(_skill, ctx, result, _name)
                 return result
 
+            # The model is sent the short part of the description; the reviewed text in full stays
+            # on the tool for read_tool_source, and the server's note is stated once per request
+            # (research_harness.server_notes), not in each of its tools (issue 155).
             tools.append(HarnessTool(name=server.planner_name(entry["name"]),
-                                     description=f"MCP {server.name}: {entry['description']}" + adapter.description,
+                                     description=f"MCP {server.name}: " + sent_description(server.name, entry),
+                                     documentation=entry["description"],
+                                     server_note=adapter.description.strip(),
                                      parameters=schema, executor=call,
                                      reads_private_data=True, category=skill.category or "mcp",
                                      provider={"provider": "mcp", "server": server.name,

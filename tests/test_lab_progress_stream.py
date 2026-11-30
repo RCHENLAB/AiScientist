@@ -42,6 +42,25 @@ def test_singular_step_count():
 # How the scheduler works is for whoever opens the activity log; the progress list has no line about
 # the dependency plan, the Coordinator, claiming a task or parallel batches (RCHENLAB/AiScientist#121).
 
+def test_dag_planner_note_goes_to_the_activity_log_only():
+    from aiscientist.gateway.app import _dag_planner_note
+
+    out = _dag_planner_note(4, True)
+    assert _kinds(out) == ["chat_thinking"]
+    assert "Coordinator" in out[0]["token"] and "up to 4 tasks in parallel" in out[0]["token"]
+    assert "parallel" not in _dag_planner_note(1, False)[0]["token"]
+
+
+def test_run_start_sends_no_scheduler_line_to_the_progress_list():
+    import inspect
+
+    from aiscientist.gateway import app
+
+    src = inspect.getsource(app)
+    assert 'say_key("🕸' not in src and "say_key(f\"🕸" not in src
+    assert "_dag_planner_note(max_concurrency, agent_memory)" in src
+
+
 def test_dag_plan_event_goes_to_the_activity_log_only():
     out = _lab_event_to_chat({"type": "lab_plan_dag", "nodes": [
         {"id": "s1", "goal": "QC"},

@@ -3873,6 +3873,9 @@ function handleRunEvent(c, msg) {
       finishAssistantStream(c); setChatRunning(c, false);
       toast(chatVisible(c) ? "Run stopped — compute released." : `Run stopped in “${chatTitle(c.sid)}”.`); break;
     case "chat_error":
+      // An error with no turn open (a request refused before anything started) opens one, so the
+      // chat says why nothing happened instead of saying nothing (RCHENLAB/AiScientist#152).
+      if (!c.run && msg.message) startAssistantStream(c);
       if (c.run) { c.run.text = `**Chat error:** ${msg.message || ""}`; c.run.outcome = "error"; }
       finishAssistantStream(c); setChatRunning(c, false);
       toast(chatVisible(c) ? "Chat error" : `Chat error in “${chatTitle(c.sid)}”`); break;

@@ -504,3 +504,295 @@ def test_the_chat_says_the_plans_species_was_not_applied_to_every_library():
     text = " ".join(str(m) for m in said)
     assert "species = 'human' from the plan is one value for 3 libraries" in text
     assert "not applied to every call" in text
+
+
+# --- B1 on v0.4.26rc5, staging run b0176a51aa7d: the libraries split into one call per species ------
+#
+# The plan's one step said the libraries "are split by species and QC'd in separate CellQC runs ...
+# the mouse libraries together, and the human library on its own". The scientist sent one
+# run_cellqc call per species. A run_cellqc call ends its step's attempt, so each attempt held one
+# species: mouse (cellqc_mouse), then human (human_grch38), then mouse again (default). The Critic
+# sent each back for the libraries it left out, the step failed after three attempts, the reply
+# called the human library "bound but not QC'd", and the dataset named after all three libraries held
+# the 31,303 mouse cells only: each call replaces the previous call's checkpoint.
+
+STAGING_STEP = ("**CellQC quality control** — Run `mcp_run_cellqc` on the three bound libraries. They "
+                "are split by species and QC'd in separate CellQC runs: the mouse libraries together, "
+                "and the human library on its own.")
+STAGING_RUN = "b0176a51aa7d"
+
+
+def _staging_lab(calls: list, briefs: list, critiques: list, planner: str) -> ResearchLab:
+    def cellqc(args, _ctx):
+        calls.append(dict(args))
+        qcd = list(args.get("samples") or LIBS)
+        return {"status": "ok", "cells_before": 100 * len(qcd), "cells_after": 90 * len(qcd),
+                "libraries_qcd": qcd}
+
+    tool = HarnessTool("mcp_run_cellqc", "CellQC test double", {"type": "object", "properties": {
+        "analysis_id": {"type": "string"}, "species": {"type": "string", "default": "auto"},
+        "max_pct_mt": {"type": "number", "default": 10},
+        "samples": {"type": "array", "items": {"type": "string"}}}}, cellqc)
+
+    def chat(messages, _tools):
+        # The staging model: a call per species, then a call for what the Critic said was missing.
+        if any(m.get("role") == "tool" for m in messages):
+            return {"content": "", "tool_calls": [{"id": "f", "type": "function", "function": {
+                "name": "finish", "arguments": json.dumps({"answer": "done"})}}]}
+        brief = next(m["content"] for m in messages if m.get("role") == "user")
+        briefs.append(brief)
+        if len(briefs) == 1:
+            args = {"analysis_id": "cellqc_mouse", "samples": list(MOUSE), "species": "mouse"}
+        elif "Do not add a call for Sample3_GSM5676874 alone" in brief:
+            args = {}
+        else:
+            args = {"analysis_id": "human_grch38", "samples": list(HUMAN), "species": "human"}
+        return {"content": "", "tool_calls": [{"id": "t", "type": "function", "function": {
+            "name": "mcp_run_cellqc", "arguments": json.dumps(args)}}]}
+
+    def complete(messages):
+        system = messages[0]["content"]
+        if "dependency DAG" in system:
+            return json.dumps([{"id": "s1", "depends_on": []}])
+        if "alternative ways to accomplish" in system:
+            return "[]"
+        if "Principal Investigator of a bioinformatics lab" in system:
+            return json.dumps({"agenda": [STAGING_STEP]})
+        if "filling in a form" in system:
+            return json.dumps([{"step": 1, "settings": {}}])
+        if "rigorous scientific Critic" in system:
+            # The staging Critic: each attempt judged on its own, against all three libraries.
+            payload = json.loads(messages[1]["content"])
+            qcd = {s for t in payload["tool_results"] for s in (t.get("result") or {}).get("libraries_qcd") or []}
+            missing = [s for s in LIBS if s not in qcd]
+            if missing:
+                critique = (f"The step goal was not met: it required all three libraries, and "
+                            f"{', '.join(missing)} is absent from the output.")
+                critiques.append(critique)
+                return json.dumps({"verdict": "revise", "score": 0.4, "critique": critique})
+            return json.dumps({"verdict": "accept", "score": 0.9, "critique": "all three libraries QC'd"})
+        return "FINAL REPORT"
+
+    decisions = {"cellranger_layout": {"n_libraries": 3, "datasets": list(LIBS),
+                                       "libraries": [{"sample": s} for s in LIBS]}}
+    return ResearchLab(HarnessContext(decisions=decisions, tunnel_port=1, model="m"),
+                       LabConfig(plan_yaml=True, plan_review=False, auto_select_skill=False,
+                                 mode="single", planner=planner),
+                       complete_fn=complete, scientist=ResearchHarness(catalog=[tool], chat_fn=chat))
+
+
+@pytest.mark.parametrize("planner", ["linear", "dag"])
+def test_a_step_split_by_species_is_retried_as_one_call_over_every_library(planner):
+    calls: list = []
+    briefs: list = []
+    critiques: list = []
+    events: list = []
+    result = _staging_lab(calls, briefs, critiques, planner).run(
+        "Do cellqc quality controll and give me a result.", events.append)
+    # Every attempt is told: one call over all three libraries, not one per species.
+    assert "ONE `mcp_run_cellqc` call QCs all of them, each species on its own" in briefs[0]
+    assert "Do not split the libraries into one call per species" in briefs[0]
+    assert "Your previous attempt" not in briefs[0]
+    # The first attempt split them anyway; the retry is told what it left out, and not to add a call
+    # for the human library alone (which replaced the mouse result on staging).
+    assert ("Your previous attempt's call QC'd only Sample1_WT, Sample2_Ddx41. Do not add a call for "
+            "Sample3_GSM5676874 alone") in briefs[1]
+    assert calls == [{"analysis_id": "cellqc_mouse", "samples": list(MOUSE), "species": "mouse"}, {}]
+    assert critiques == ["The step goal was not met: it required all three libraries, and "
+                         "Sample3_GSM5676874 is absent from the output."]
+    assert [e["verdict"] for e in _of(events, "critic")] == ["revise", "accept"]
+    assert result.accepted_steps == 1 and not _of(events, "step_failure")
+
+
+def test_a_plan_that_chooses_the_libraries_gets_no_one_call_note():
+    """`samples` pinned by the plan: every call QCs exactly those, so there is nothing to split."""
+    briefs: list = []
+    lab = _qc_lab([], briefs, {"species": "mouse"}, LIBS, step=TWO_STEP,
+                  settings={"species": "mouse", "samples": list(MOUSE), "max_pct_mt": 10})
+    lab.run("Do cellqc quality control on the mouse libraries", lambda _e: None)
+    assert "call QCs all of them" not in briefs[0]
+
+
+def test_one_library_gets_no_one_call_note():
+    briefs: list = []
+    _qc_lab([], briefs, {}, HUMAN).run("Do cellqc quality control", lambda _e: None)
+    assert "call QCs all of them" not in briefs[0]
+
+
+def test_the_planner_is_told_one_cellqc_call_not_one_per_species():
+    from aiscientist.tools._lib.cellranger import cellranger_layout_hint
+    lib = {"bam": True, "raw": ["h5"], "filtered": ["h5"]}
+    # Three folders bound (B1), or one folder holding three libraries (B2): the same rule.
+    for datasets in (list(LIBS), ["CellQC_testdata"]):
+        hint = cellranger_layout_hint({"n_libraries": 3, "datasets": datasets, "all_have_bam": True,
+                                       "libraries": [{**lib, "sample": s} for s in LIBS]})
+        assert "plan ONE `run_cellqc` over every library (not one per folder or per species" in hint
+        assert "QCs each species on its own" in hint
+    one = cellranger_layout_hint({"n_libraries": 1, "datasets": ["Sample3_GSM5676874"], "all_have_bam": True,
+                                  "libraries": [{**lib, "sample": "Sample3_GSM5676874"}]})
+    assert "plan ONE" not in one
+
+
+def _staging_rounds():
+    """The three attempts of staging run b0176a51aa7d, as the run recorded them."""
+    mouse = [_library("Sample1_WT", "mouse", 18681, 18011, 16750, mito=0.75, ambient=0.025, kappa=0.3,
+                      removed={"min_counts": 4, "min_features": 27, "max_pct_mt": 541, "several_thresholds": 98}),
+             _library("Sample2_Ddx41", "mouse", 15872, 15482, 14553, mito=0.77, ambient=0.016, kappa=0.3,
+                      removed={"min_counts": 2, "min_features": 28, "max_pct_mt": 317, "several_thresholds": 43})]
+    human = [_library("Sample3_GSM5676874", "human", 13559, 11234, 10223, mito=6.09, ambient=0.010, kappa=0.71,
+                      removed={"min_counts": 0, "min_features": 16, "max_pct_mt": 2277, "several_thresholds": 32})]
+    th = {"min_counts": 500, "min_features": 300, "max_pct_mt": 10.0}
+
+    def call(analysis, libs, args):
+        before = sum(lib["cells_cellranger"] for lib in libs)
+        after = sum(lib["cells_after_doublets"] for lib in libs)
+        return {"tool": "mcp_run_cellqc", "ok": True, "args": args, "result": {
+            "status": "ok", "analysis_id": analysis, "libraries": libs, "n_libraries": len(libs),
+            "cells_before": before, "cells_after": after, "thresholds": th, "threshold_defaults": th,
+            "warnings": [], "notes": []}}
+
+    critique = ("The run produced a usable QC result for the two mouse libraries, but the step goal was "
+                "not met: it required all three libraries, and Sample3_GSM5676874 (human, GRCh38) is "
+                "absent from the output.")
+    attempts = [call("cellqc_mouse", mouse, {"analysis_id": "cellqc_mouse", "samples": list(MOUSE)}),
+                call("human_grch38", human, {"analysis_id": "human_grch38", "samples": list(HUMAN)}),
+                call("default", mouse, {"samples": list(MOUSE)})]
+    return [{"step": STAGING_STEP, "specialist": "QC", "verdict": {"verdict": "revise", "critique": critique},
+             "scientist_result": {"steps": [step]}} for step in attempts]
+
+
+def _bound_three(art):
+    (art / "data").mkdir(parents=True, exist_ok=True)
+    (art / "data" / "dataset_results.json").write_text(json.dumps({"cellranger_layout": {
+        "n_libraries": 3, "datasets": list(LIBS), "libraries": [{"sample": s} for s in LIBS]}}))
+
+
+def test_a_library_qcd_by_another_attempt_is_not_called_bound_but_not_qcd(tmp_path):
+    art = tmp_path / "artifacts"
+    _bound_three(art)
+    run = SimpleNamespace(rounds=_staging_rounds(), skipped_steps=[])
+    reply = gw_app._qc_chat_reply(art, run)
+    assert reply.startswith("**Quality control not accepted** — `run_cellqc` on Sample1_WT, Sample2_Ddx41.")
+    assert "the numbers below are the last attempt's" in reply
+    assert "| Sample1_WT | 18,681 |" in reply and "| Sample2_Ddx41 | 15,872 |" in reply
+    assert "Bound but not QC'd" not in reply
+    assert ("- **QC'd by another attempt of this step, not in this result:** Sample3_GSM5676874 — "
+            "13,559 → 10,223 cells (CellQC analysis `human_grch38`).") in reply
+    brief = "\n".join(gw_app._brief_qc_lines(gw_app._qc_step_outcome(run), art))
+    assert "Bound but not QC'd" not in brief
+    assert "**QC'd by another attempt of this step, not in this result:** Sample3_GSM5676874 — 13,559" in brief
+    # A library no call QC'd is still said to be so.
+    run.rounds = run.rounds[2:]
+    reply = gw_app._qc_chat_reply(art, run)
+    assert "- **Bound but not QC'd:** Sample3_GSM5676874." in reply and "another attempt" not in reply
+
+
+def _checkpoint(work, name, species, libraries, n=4):
+    ad = pytest.importorskip("anndata")
+    np = pytest.importorskip("numpy")
+    data = ad.AnnData(np.ones((n, 6), dtype=np.float32))
+    data.obs_names = [f"{species}_{i}" for i in range(n)]
+    data.layers["counts"] = data.X.copy()
+    data.uns["cellqc"] = {"species": species, "libraries": list(libraries)}
+    work.mkdir(parents=True, exist_ok=True)
+    data.write_h5ad(work / name)
+
+
+STAGING_NAME = f"{'_'.join(LIBS)}.processed.20261130-1015.{STAGING_RUN}.h5ad"
+
+
+def test_a_dataset_is_never_named_after_a_library_it_does_not_hold(tmp_path):
+    from aiscientist.tools._lib.result_dataset import export
+
+    _checkpoint(tmp_path / "work", "adata_qc.h5ad", "mouse", MOUSE)       # the last call: mouse only
+    out = export(tmp_path, STAGING_NAME, {"run_id": STAGING_RUN, "bound_libraries": list(LIBS),
+                                          "library_names": {}})
+    assert out["status"] == "ok"
+    rd = out["result_dataset"]
+    assert rd["name"] == f"Sample1_WT_Sample2_Ddx41.mouse.processed.20261130-1015.{STAGING_RUN}.h5ad"
+    assert rd["libraries"] == list(MOUSE) and rd["species"] == "mouse"
+    assert rd["libraries_left_out"] == ["Sample3_GSM5676874"]
+    assert "bound_libraries" not in rd and "library_names" not in rd
+    assert json.loads((tmp_path / "artifacts/data/result_dataset.json").read_text())["name"] == rd["name"]
+
+
+@pytest.mark.parametrize("held, names", [
+    (LIBS, {}),                                                     # one species, all three libraries
+    (("original", "original_2", "original_3"),                       # uploads, named by their directory
+     {"original": LIBS[0], "original_2": LIBS[1], "original_3": LIBS[2]}),
+])
+def test_a_dataset_that_holds_every_bound_library_keeps_its_name(tmp_path, held, names):
+    from aiscientist.tools._lib.result_dataset import export
+
+    _checkpoint(tmp_path / "work", "adata_qc.h5ad", "mouse", held)
+    out = export(tmp_path, STAGING_NAME, {"run_id": STAGING_RUN, "bound_libraries": list(LIBS),
+                                          "library_names": names})
+    assert out["result_dataset"]["name"] == STAGING_NAME
+    assert "libraries_left_out" not in out["result_dataset"]
+
+
+def test_each_species_dataset_is_named_by_the_runs_names_for_its_libraries(tmp_path):
+    from aiscientist.tools._lib.result_dataset import export
+
+    _checkpoint(tmp_path / "work", "adata_qc.h5ad", "mouse", ("original", "original_2"))
+    _checkpoint(tmp_path / "work", "adata_qc.human.h5ad", "human", ("original_3",))
+    out = export(tmp_path, STAGING_NAME, {"run_id": STAGING_RUN, "bound_libraries": list(LIBS),
+                                          "library_names": {"original": LIBS[0], "original_2": LIBS[1],
+                                                            "original_3": LIBS[2]}})
+    mouse, human = out["result_datasets"]
+    assert mouse["name"] == f"Sample1_WT_Sample2_Ddx41.mouse.processed.20261130-1015.{STAGING_RUN}.h5ad"
+    assert human["name"] == f"Sample3_GSM5676874.human.processed.20261130-1015.{STAGING_RUN}.h5ad"
+    assert human["libraries"] == ["Sample3_GSM5676874"]
+
+
+def test_the_gateway_tells_the_exporter_which_libraries_were_bound(tmp_path):
+    import asyncio
+    from aiscientist.tools._lib.result_dataset import export
+
+    _checkpoint(tmp_path / STAGING_RUN / "work", "adata_qc.h5ad", "mouse", MOUSE)
+    sent: list = []
+
+    class Executor:                                       # the HPC3 export job, run in place
+        should_cancel = None
+
+        def wrote_checkpoint(self):
+            return True
+
+        def run_tool(self, name, args, ctx):
+            sent.append(args["meta"])
+            return export(ctx.workspace, args["name"], args["meta"])
+
+    conn = SimpleNamespace(settings=SimpleNamespace(temp_ttl_days=3, checkpoint_ttl_days=7, session_cleanup=True),
+                           workspace=tmp_path, owner="u")
+    layout = {"n_libraries": 3, "datasets": list(LIBS), "libraries": [{"sample": s} for s in LIBS]}
+    said: list = []
+    rd = asyncio.run(gw_app._export_result_dataset(
+        conn, STAGING_RUN, {"input_name": "_".join(LIBS), "cellranger_layout": layout}, Executor(), "q",
+        lambda *a, **k: said.append(a)))
+    assert sent[0]["bound_libraries"] == list(LIBS) and sent[0]["library_names"] == {}
+    assert rd["name"].startswith("Sample1_WT_Sample2_Ddx41.mouse.processed.")
+    assert any("Sample1_WT_Sample2_Ddx41.mouse.processed." in str(a) for a in said)
+    assert not any("Sample3_GSM5676874" in str(a) for a in said)
+
+
+def test_the_bound_libraries_are_named_as_the_run_names_them():
+    layout = {"libraries": [{"sample": "Ddx41_sample2", "dir": "/d/datasets/u1/original", "rel": "."},
+                            {"sample": "Sample1_WT", "dir": "/d/in/Sample1_WT", "rel": "."}]}
+    assert gw_app._bound_library_names(layout) == (["Ddx41_sample2", "Sample1_WT"], {"original": "Ddx41_sample2"})
+    assert gw_app._bound_library_names(None) == ([], {})
+
+
+def test_cellqcs_result_directory_is_named_after_the_libraries_it_holds(tmp_path, monkeypatch):
+    monkeypatch.setattr(gw_app, "CONSOLE_RUNS_DIR", tmp_path)
+    conn = SimpleNamespace(owner="yijus12", settings=SimpleNamespace(
+        temp_ttl_days=3, checkpoint_ttl_days=7, session_cleanup=True))
+    layout = {"n_libraries": 3, "datasets": list(LIBS), "libraries": [{"sample": s} for s in LIBS]}
+    decisions = {"input_name": "_".join(LIBS), "cellranger_layout": layout}
+    pointer = gw_app._result_pointer_path("yijus12", STAGING_RUN, "cellqc")
+    pointer.parent.mkdir(parents=True)
+    for held, stem in ((MOUSE, "Sample1_WT_Sample2_Ddx41"), (LIBS, "_".join(LIBS))):
+        pointer.write_text(json.dumps({"path": "/hpc/result/cellqc", "libraries": list(held),
+                                       "files": [{"name": "report.html", "size": 9}], "size_bytes": 9}))
+        rec = gw_app._stamp_cellqc_result(conn, STAGING_RUN, decisions, True, lambda *a: None)
+        assert rec["name"].startswith(f"{stem}.cellqc.") and rec["name"].endswith(f".{STAGING_RUN}")
+        assert rec.get("libraries_left_out", []) == [lib for lib in LIBS if lib not in held]

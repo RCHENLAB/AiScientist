@@ -231,6 +231,106 @@ def test_the_config_folder_the_settings_file_links_into_is_a_server_folder(tmp_p
     assert out == "Could not read …/llm_creds.tgz.enc"
 
 
+# --- a run's download (RCHENLAB/AiScientist#152, item 5) -------------------------------------------
+#
+# The "Download all" folder of a run on a HECA file gave the shared file's path on the server in
+# results/extra/data/dataset_summary.md and in the table made from dataset_results.json
+# ("/data/aiscientist/shared-datasets/heca/..."): the preflight writes dataset_path as it read it,
+# the folder copied both as they were, and the shared datasets' root was not a server folder.
+
+SHARED = "/srv/aisci-test/shared-datasets"
+LENS = f"{SHARED}/heca/v2026.11.1/Lens_scRNA_allcells.h5ad"
+
+
+def test_the_shared_datasets_root_is_a_server_folder(monkeypatch):
+    monkeypatch.delenv("AISCIENTIST_SHARED_DATASETS_ROOT", raising=False)
+    assert redact_server_paths(f"dataset_path: {LENS}") == f"dataset_path: {LENS}"
+    monkeypatch.setenv("AISCIENTIST_SHARED_DATASETS_ROOT", SHARED)
+    assert redact_server_paths(f"dataset_path: {LENS}") == "dataset_path: …/Lens_scRNA_allcells.h5ad"
+    redact = errors.server_path_redactor()
+    assert redact(f"{LENS} and {STATE}/x.json") == "…/Lens_scRNA_allcells.h5ad and …/x.json"
+
+
+def test_the_download_of_a_run_shows_no_server_path(gw, tmp_path, monkeypatch):
+    import io
+    import json
+    import zipfile
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(gw, "_AUTH_ENABLED", False)
+    monkeypatch.setenv("AISCIENTIST_SHARED_DATASETS_ROOT", SHARED)
+    run = tmp_path / "runs" / "tester" / "1843e2dfdfe0"
+    table = "cell type,CRYAA\nLens fiber,1200.5\n"
+    files = {
+        "artifacts/data/dataset_summary.md": f"# Dataset\n\n- dataset_path: {LENS}\n- cells: 55,679\n",
+        "artifacts/data/dataset_results.json": json.dumps({"dataset_path": LENS, "n_obs": 55679}),
+        "artifacts/tables/by_type.csv": table,
+        "artifacts/report/plan.yaml": "plan: 1\nrequest: Show CRYAA by cell type\nsteps: []\n",
+        "artifacts/report/summary.md": f"CRYAA is highest in lens fiber cells of `{LENS}`.\n",
+    }
+    for rel, text in files.items():
+        (run / rel).parent.mkdir(parents=True, exist_ok=True)
+        (run / rel).write_text(text, encoding="utf-8")
+    (run / "artifacts/figures").mkdir()
+    (run / "artifacts/figures/dot.png").write_bytes(b"\x89PNG dot")
+
+    r = TestClient(gw.app).get("/api/bundle/tester/1843e2dfdfe0")
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        names = z.namelist()
+        got = {n: z.read(n) for n in names}
+    top = "1843e2dfdfe0/"
+    assert top + "summary.md" in names                            # the report folder, checked and valid
+    assert top + "results/extra/data/dataset_summary.md" in names
+    assert top + "results/tables/records/dataset_results.tsv" in names
+    for name, data in got.items():
+        assert SHARED.encode() not in data, name
+    assert b"dataset_path: \xe2\x80\xa6/Lens_scRNA_allcells.h5ad" in got[top + "results/extra/data/dataset_summary.md"]
+    assert got[top + "results/tables/by_type.csv"] == table.encode()   # a file with no path, as it is
+    assert got[top + "results/figures/dot.png"] == b"\x89PNG dot"
+    assert LENS in (run / "artifacts/data/dataset_summary.md").read_text()   # the run's own files keep it
+
+
+
+def test_the_fallback_download_of_every_artifact_shows_no_server_path(gw, tmp_path, monkeypatch):
+    """A report folder that fails its check sends the whole artifacts folder instead: the same texts,
+    so they lose the server paths too. Binary files and a run's own files are as they were."""
+    import io
+    import json
+    import zipfile
+
+    from fastapi.testclient import TestClient
+
+    from aiscientist.reporting import report_folder
+
+    monkeypatch.setattr(gw, "_AUTH_ENABLED", False)
+    monkeypatch.setenv("AISCIENTIST_SHARED_DATASETS_ROOT", SHARED)
+    monkeypatch.setattr(report_folder, "build_report_folder", lambda *a, **k: ["forced failure"])
+    run = tmp_path / "runs" / "tester" / "5e1f0a11bac7"
+    files = {
+        "artifacts/data/dataset_summary.md": f"- dataset_path: {LENS}\n",
+        "artifacts/data/dataset_results.json": json.dumps({"dataset_path": LENS}),
+        "artifacts/process/run_state.yaml": f"dataset: {LENS}\n",
+    }
+    for rel, text in files.items():
+        (run / rel).parent.mkdir(parents=True, exist_ok=True)
+        (run / rel).write_text(text, encoding="utf-8")
+    (run / "artifacts/figures").mkdir()
+    (run / "artifacts/figures/dot.png").write_bytes(b"\x89PNG " + LENS.encode())
+
+    r = TestClient(gw.app).get("/api/bundle/tester/5e1f0a11bac7")
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        got = {n: z.read(n) for n in z.namelist()}
+    assert "data/dataset_summary.md" in got                         # the whole artifacts folder
+    for name in ("data/dataset_summary.md", "data/dataset_results.json", "process/run_state.yaml"):
+        assert SHARED.encode() not in got[name], name
+        assert b"Lens_scRNA_allcells.h5ad" in got[name], name
+    assert json.loads(got["data/dataset_results.json"])["dataset_path"].endswith("/Lens_scRNA_allcells.h5ad")
+    assert got["figures/dot.png"] == b"\x89PNG " + LENS.encode()   # a binary file goes in as it is
+    assert LENS in (run / "artifacts/data/dataset_summary.md").read_text()
+
 def test_the_reply_filter_takes_every_error_reply_and_leaves_the_others():
     pytest.importorskip("httpx")
     from fastapi import FastAPI, HTTPException

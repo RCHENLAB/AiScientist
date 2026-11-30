@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import shlex
 from typing import Any, Callable
 
@@ -152,6 +153,56 @@ for state in root.glob("*/state.json"):
                 target = dest / query.name / source.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
+# The per-cell counts of a finished query (query.h5ad) are a result of the run. They go to the run's
+# result/ folder beside work/ and artifacts/, which comes to the server with CellQC's matrices when the
+# session ends; artifacts/ is copied after every call and is no place for a file of gigabytes. A hard
+# link where the file system allows one, else a copy, through a hidden name. A query an earlier run of
+# this chat computed (linked in by the gateway, marked .linked-from-<run>) is that run's result.
+def finished(query):
+    try:
+        return json.loads((query / "done.json").read_text()).get("state") == "COMPLETED"
+    except (OSError, ValueError, AttributeError):
+        return False
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+artifacts = Path(os.environ["AISCIENTIST_ARTIFACTS"])
+results = artifacts.parent / "result"
+work = os.environ.get("AISCIENTIST_WORK", "")
+linked = {mark.parent.name: mark.name[len(".linked-from-"):] for mark in root.glob("*/.linked-from-*")}
+kept = {}
+if work and Path(work).parent == artifacts.parent and results.is_dir() and not results.is_symlink():
+    for state in root.glob("*/state.json"):
+        query = state.parent
+        if query.is_symlink() or query.name in linked:
+            continue
+        source = query / "query.h5ad"
+        target = results / "gene_expression" / query.name / "query.h5ad"
+        shared = target.is_file() and same_file(source, target)
+        if not (finished(query) and source.is_file() and not source.is_symlink()):
+            if shared:
+                target.unlink()      # a computation that did not finish wrote into the file it shares
+            continue
+        kept[query.name] = "result/gene_expression/" + query.name + "/query.h5ad"
+        if shared or (target.is_file() and (target.stat().st_size, target.stat().st_mtime_ns)
+                      == (source.stat().st_size, source.stat().st_mtime_ns)):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(".query.h5ad.part")
+        if part.exists():
+            part.unlink()
+        try:
+            os.link(source, part)
+        except OSError:
+            shutil.copy2(source, part)
+        os.replace(part, target)
+asked = result.get("query_id")
+if isinstance(asked, str) and asked in kept:
+    result["query_file"] = kept[asked]
+if isinstance(asked, str) and asked in linked:
+    result["from_run"] = linked[asked]
 # Save the complete response as evidence before bounding the transport envelope.
 result.pop("markdown", None)
 dest.mkdir(parents=True, exist_ok=True)
@@ -174,7 +225,8 @@ if "rows" in result:
         result["rows_note"] = (f"{result['rows_omitted']} rows are not shown. get_summary with gene set to one "
                                "gene ranks that gene alone; read_text reads full_table a page at a time.")
 if len(json.dumps(result)) > 14000:
-    result = {k: result[k] for k in ("state", "query_id") if k in result and len(json.dumps(result[k])) < 1000}
+    result = {k: result[k] for k in ("state", "query_id", "query_file", "from_run")
+              if k in result and len(json.dumps(result[k])) < 1000}
     result.update(response_omitted=True, full_result="gene_expression/mcp_result.json")
 atlas = Path(os.environ["ATLAS_H5AD"])
 stat = atlas.stat()
@@ -182,6 +234,113 @@ print(json.dumps({"result": result, "atlas": {"path": str(atlas.resolve()),
     "version": os.environ["AISCI_ATLAS_RELEASE"],
     "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}}, separators=(",", ":")))
 '''
+
+# A run that continues an earlier run of its chat reaches that run's atlas queries by their query_id
+# (RCHENLAB/AiScientist#152): the server looks a query up only in its own data folder, which is the
+# run's skill folder on HPC3, so before a call that names a query this run does not have, the gateway
+# hard-links the earlier run's query into it (``LINK_EARLIER``: no copy of the counts, and only
+# metadata on the login node). Runs inside the image before such a call: the server writes some of a
+# query's files in place (gene_resolution.tsv on every submit_query), so each linked file but the
+# counts first gets a copy of its own; and when submit_query may compute a linked query again (rerun,
+# or a query that did not finish), the linked folder is removed, so the computation writes new files,
+# never into the ones the earlier run keeps. A later call that names it links it again.
+OWN_FILES = '''import json, os, shutil
+from pathlib import Path
+root = Path(os.environ["AISCI_DATA_DIR"]) / "atlas-expression-exploration"
+submit = os.environ.get("AISCI_ATLAS_SUBMIT", "")
+for mark in sorted(root.glob("*/.linked-from-*")):
+    query = mark.parent
+    if query.is_symlink() or not query.is_dir():
+        continue
+    try:
+        done = json.loads((query / "done.json").read_text()).get("state")
+    except (OSError, ValueError, AttributeError):
+        done = None
+    if submit == "rerun" or (submit and done != "COMPLETED"):
+        shutil.rmtree(query)
+        continue
+    for path in sorted(query.iterdir()):
+        if (path.name != "query.h5ad" and path.is_file() and not path.is_symlink()
+                and path.stat().st_nlink > 1):
+            own = path.with_name("." + path.name + ".own")
+            shutil.copy2(path, own)
+            os.replace(own, path)
+'''
+
+SERVER = "atlas-expression-exploration"
+# A query folder's name, by the server's own rule (aiscientist_mcp.common.paths.safe_id).
+_QUERY_ID = re.compile(r"[A-Za-z0-9._-]{1,120}")
+_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# What the server reads of a finished query: its record, its state, the counts and the tables.
+_QUERY_FILES = ("summary_*.tsv", "gene_resolution.tsv", "done.json", "query.h5ad")
+
+
+def query_folder(work_dir: str, query_id: str) -> str:
+    """Where the server keeps ``query_id`` in a run whose work folder on HPC3 is ``work_dir``:
+    ``$AISCI_DATA_DIR/atlas-expression-exploration/<query_id>``, with ``AISCI_DATA_DIR`` the skill's
+    folder of the run (mcp_bridge sets it to ``$AISCIENTIST_ENV_DIR``)."""
+    from .research_lab.tooling import skill_workdir
+    return posixpath.join(work_dir, skill_workdir(SKILL), SERVER, query_id)
+
+
+def link_earlier_script(dest: str, sources: "list[tuple[str, str]]") -> str:
+    """The login-node command that links the first finished query of ``sources`` (``(run_id, its
+    query folder)``, newest first) into ``dest``, unless ``dest`` holds the query already. Prints
+    ``here``, ``linked <run_id>`` or ``missing``. ``state.json`` is linked last, so a folder that was
+    not completed is not a query to the server, and is completed by the next call. Only test, mkdir,
+    ln and touch: nothing is read or copied."""
+    q = shlex.quote
+    lines = [f"d={q(dest)}", 'if [ -e "$d/state.json" ]; then echo here; exit 0; fi']
+    for run_id, src in sources:
+        files = " ".join(f'"$s"/{name}' for name in _QUERY_FILES)
+        lines += [
+            f"s={q(src)}",
+            'if [ -d "$s" ] && [ ! -L "$s" ] && [ -f "$s/state.json" ] && [ ! -L "$s/state.json" ] '
+            '&& [ -f "$s/done.json" ] && [ -f "$s/query.h5ad" ] && [ ! -L "$s/query.h5ad" ]; then',
+            '  mkdir -p "$d" || exit 1',
+            f"  for f in {files}; do",
+            '    if [ -f "$f" ] && [ ! -L "$f" ]; then ln -f "$f" "$d/" || exit 1; fi',
+            "  done",
+            f'  touch "$d/.linked-from-{run_id}" && ln -f "$s/state.json" "$d/state.json" || exit 1',
+            f"  echo linked {run_id}",
+            "  exit 0",
+            "fi",
+        ]
+    lines.append("echo missing")
+    return "\n".join(lines) + "\n"
+
+
+def link_earlier_query(query_id: str, executor: Any) -> str:
+    """Make ``query_id`` reachable in this run when an earlier run of the chat that this run continues
+    computed it (``executor.continued_runs``: ``(run_id, work folder on HPC3)``, newest first, set by
+    the gateway). Returns the run it was linked from, or "" when nothing was done (this run has it,
+    nothing to continue, no HPC3 session); raises ValueError when no such run has it any more, so the
+    model reads what to do instead of the server's "unknown query_id"."""
+    continued = tuple(getattr(executor, "continued_runs", None) or ())
+    remote = getattr(executor, "remote", None)
+    work = str(getattr(executor, "work_dir", "") or "")
+    if (not continued or remote is None or not work.startswith("/")
+            or not _QUERY_ID.fullmatch(query_id or "") or ".." in query_id):
+        return ""
+    sources = [(run_id, query_folder(folder, query_id)) for run_id, folder in continued
+               if _RUN_ID.fullmatch(str(run_id)) and str(folder).startswith("/")
+               and ".." not in str(folder).split("/")
+               and posixpath.normpath(str(folder)) != posixpath.normpath(work)]
+    if not sources:
+        return ""
+    try:
+        done = remote.exec(link_earlier_script(query_folder(work, query_id), sources), timeout=60)
+    except Exception:  # noqa: BLE001 - unreachable: the server answers for the query itself
+        return ""
+    said = (getattr(done, "stdout", "") or "").split()
+    if not getattr(done, "ok", False) or not said:
+        return ""
+    if said[0] == "missing":
+        runs = ", ".join(run_id for run_id, _ in sources)
+        raise ValueError(f"query_id {query_id!r} is neither in this run nor, on HPC3, in the earlier "
+                         f"runs this chat continues ({runs}). Call submit_query with its genes to "
+                         "compute it again.")
+    return said[1] if said[0] == "linked" and len(said) > 1 else ""
 
 
 def configured_atlases() -> dict[str, str]:
@@ -272,6 +431,14 @@ class AtlasAdapter:
                  'if [ -n "${AISCIENTIST_TOOL_CACHE:-}" ]; then\n'
                  '  export ATLAS_HGNC="$AISCIENTIST_TOOL_CACHE/atlas-expression/hgnc_complete_set.txt"\n'
                  'fi\n')
+        if getattr(executor, "continued_runs", None):
+            # A query an earlier run of this chat computed: linked in before the call, the files it
+            # shares made this run's own inside the job (OWN_FILES).
+            if isinstance(args.get("query_id"), str):
+                link_earlier_query(args["query_id"], executor)
+            submit = ("rerun" if args.get("rerun") else "submit") if tool == "submit_query" else ""
+            setup += (f"export AISCI_ATLAS_SUBMIT={submit}\n"
+                      "python - <<'AISCI_ATLAS_OWN' || exit $?\n" + OWN_FILES + "AISCI_ATLAS_OWN\n")
         # Both the source path and its session copy are accepted above. Let the
         # server read its bound copy through ATLAS_H5AD, never the source host path.
         arguments = {key: value for key, value in args.items() if key != "atlas"}

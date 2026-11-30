@@ -10,7 +10,7 @@ from ..tool_schema import TOOL_NAME, NAME_LEFT, NAME_RIGHT, REPORT_TOOL, PlanPar
 from ..plan_doc import PlanDoc, PlanStep, call_settings, check_plan
 from ..tool_names import canonical_tool_name
 from ..skills import Skill, get_skill, refresh_skills
-from ..research_harness import HarnessContext, HarnessTool
+from ..research_harness import HarnessContext, HarnessTool, server_notes
 
 from .models import CodeExecutor
 
@@ -146,6 +146,15 @@ def make_run_code_tool(executor: CodeExecutor | None,
     )
 
 
+_IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+
+def skill_workdir(name: str) -> str:
+    """A skill's own folder under the run's work folder (``$AISCIENTIST_ENV_DIR`` of its jobs), which
+    persists across the skill's calls in one run."""
+    return "env/" + re.sub(r"[^\w.\-]", "_", name)
+
+
 def make_run_in_environment_tool(executor: Any,
                                  environments: "Callable[[str], list] | None" = None) -> "HarnessTool | None":
     """``run_in_environment`` — run a skill's shell commands inside the environment its SKILL.md
@@ -231,7 +240,7 @@ def make_run_in_environment_tool(executor: Any,
         folder = _Path(skill.folder) if skill.folder else None
         files = {rel: str(folder / rel) for rel in skill.files
                  if folder is not None and (folder / rel).is_file()}
-        workdir = "env/" + re.sub(r"[^\w.\-]", "_", skill.name)
+        workdir = skill_workdir(skill.name)
         from ..skills_registry import execute
         # Platform callers select resources, the user's tool cache and extra read-only folders; none
         # is in the schema, so the model cannot set them.
@@ -279,8 +288,10 @@ def make_run_in_environment_tool(executor: Any,
 
     from ..skills import SKILLS, refresh_skills
     refresh_skills()
-    declared = [f"  - {s.name}: {s.image}" for s in sorted(SKILLS.values(), key=lambda s: s.name)
-                if s.image]
+    # Without the digest: the model names the skill, never its image, and the skill's pinned
+    # digest is what runs (issue 155: each one was 72 characters in every turn and the plan prompt).
+    declared = [f"  - {s.name}: {_IMAGE_DIGEST.sub('', s.image)}"
+                for s in sorted(SKILLS.values(), key=lambda s: s.name) if s.image]
     description = (
         "Run SHELL commands inside the software environment a SKILL declares (the `image:` in its "
         "SKILL.md), as a CPU Slurm job on HPC3. Use it to follow a skill whose steps are "
@@ -672,3 +683,32 @@ def _planner_tool_description(tool: HarnessTool) -> str:
     defaults = [_describe_param(n, props[n]) for n in names
                 if n in props and "default" in props[n]]
     return tool.description + (" Declared defaults: " + "; ".join(defaults) if defaults else "")
+
+
+def _planner_tool_settings(tool: Any) -> str:
+    """The settings a tool takes, for the draft's tool list, so the PI can name a step's settings in
+    its structured steps: ``' Settings: min_genes (integer), flavor (string: seurat/cell_ranger)'``."""
+    props = (getattr(tool, "parameters", None) or {}).get("properties") or {}
+    bits = []
+    for name, spec in list(props.items())[:24]:
+        if not isinstance(spec, dict):
+            continue
+        kind = str(spec.get("type") or "any")
+        if spec.get("enum"):
+            kind += ": " + "/".join(map(str, spec["enum"][:8]))
+        bits.append(f"{name} ({kind})")
+    return (" Settings: " + ", ".join(bits) + ".") if bits else ""
+
+
+def _planner_tools_block(catalog: "Iterable[HarnessTool]", input_gaps: "dict[str, str]") -> str:
+    """The planner's list of the tools the Scientist can run: one line per tool (a tool whose input
+    is not attached says so), the report step, then each server's note once (issue 155)."""
+    from .step_kinds import _REPORT_TOOL_LINE      # step_kinds imports this module
+    tools = [t for t in catalog if t.name != "finish"]
+    lines = "\n".join(
+        f"- {t.name}: {_planner_tool_description(t)}" + _planner_tool_settings(t)
+        + (f" [CANNOT RUN IN THIS CHAT: {input_gaps[t.name]} Do not plan it.]"
+           if t.name in input_gaps else "")
+        for t in tools) + "\n" + _REPORT_TOOL_LINE
+    notes = server_notes(tools)
+    return lines + ("\n" + notes if notes else "")

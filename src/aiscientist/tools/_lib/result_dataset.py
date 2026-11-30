@@ -109,12 +109,69 @@ def _plain(value: Any) -> Any:
     return strip(json.loads(json.dumps(value, default=str)))
 
 
+def libraries_left_out(libraries: "list[str]", bound: "list[str]",
+                       names: "dict[str, str] | None" = None) -> "list[str]":
+    """The bound libraries (``bound``, by the run's names) that a QC result holding ``libraries``
+    (as the QC tool names them; ``names`` maps a tool's name to the run's) does not hold. [] when
+    either list is unknown: a name is changed only on a record that says what the result holds."""
+    if not libraries or not bound:
+        return []
+    held = {(names or {}).get(str(lib), str(lib)) for lib in libraries}
+    return [str(lib) for lib in bound if str(lib) not in held]
+
+
+def libraries_stem(libraries: "list[str]", names: "dict[str, str] | None" = None) -> str:
+    """A file-name stem listing ``libraries`` by the run's names."""
+    joined = "_".join((names or {}).get(str(lib), str(lib)) for lib in libraries)
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", joined).strip("._-")[:60] or "dataset"
+
+
+def _named_after(name: str, stem: str, species: str) -> str:
+    """``name`` with its input part replaced by ``stem`` and ``species``:
+    ``<libraries>.<species>.processed.<time>.<run>.h5ad``."""
+    suffix = name[name.index(".processed."):] if ".processed." in name else ".h5ad"
+    return f"{stem}.{species}{suffix}" if species else f"{stem}{suffix}"
+
+
+def _cellqc_record(path: Path, ad: Any) -> "tuple[str, list[str]]":
+    """``(species, libraries)`` a CellQC checkpoint records in ``uns["cellqc"]``; ("", []) without."""
+    checkpoint = ad.read_h5ad(path, backed="r")
+    try:
+        cellqc = checkpoint.uns.get("cellqc", {})
+        species = re.sub(r"[^A-Za-z0-9_-]+", "_", str(cellqc.get("species") or ""))
+        return species, [str(lib) for lib in cellqc.get("libraries", [])]
+    finally:
+        checkpoint.file.close()
+
+
 def export(workspace: "str | Path", name: str, meta: "dict[str, Any] | None" = None) -> "dict[str, Any]":
-    """Export each species' QC checkpoint separately, retaining the single-dataset interface."""
+    """Export each species' QC checkpoint separately, retaining the single-dataset interface.
+
+    ``meta`` may name the run's bound libraries (``bound_libraries``, by the run's names) and the
+    names the QC tool gives them (``library_names``: {tool's name: run's name}). A dataset is then
+    never named after a library whose cells it does not hold: staging run b0176a51aa7d bound three
+    libraries, its last CellQC call QC'd the two mouse ones, and the file named after all three held
+    31,303 mouse cells only. It is named after its own libraries and species instead, as each
+    species' dataset is."""
+    meta = dict(meta or {})
+    bound = [str(lib) for lib in meta.pop("bound_libraries", None) or [] if str(lib)]
+    names = {str(k): str(v) for k, v in (meta.pop("library_names", None) or {}).items()}
     work = Path(workspace) / "work"
     bases = [p for p in [work / BASE_CHECKPOINT, *sorted(work.glob("adata_qc.*.h5ad"))]
              if p.is_file()]
     if len(bases) < 2:
+        if bound and bases == [work / BASE_CHECKPOINT] and ".processed." in (name or ""):
+            try:
+                import anndata as ad
+                species, libraries = _cellqc_record(bases[0], ad)
+            except Exception:  # noqa: BLE001 - no record to read: the name stays, the export goes on
+                species, libraries = "", []
+            missing = libraries_left_out(libraries, bound, names)
+            if missing:
+                held = [names.get(lib, lib) for lib in libraries]
+                name = _named_after(name, libraries_stem(libraries, names), species)
+                meta.update(libraries=held, libraries_left_out=missing,
+                            **({"species": species} if species else {}))
         return _export_checkpoint(workspace, name, meta)
     if not re.fullmatch(r"[A-Za-z0-9._-]+\.h5ad", name or ""):
         return {"status": "error", "error": f"bad result file name {name!r}"}
@@ -124,17 +181,10 @@ def export(workspace: "str | Path", name: str, meta: "dict[str, Any] | None" = N
         return {"status": "error", "error": f"cannot export the result dataset: {exc}"}
     datasets = []
     for base in bases:
-        checkpoint = ad.read_h5ad(base, backed="r")
-        try:
-            cellqc = checkpoint.uns.get("cellqc", {})
-            species = str(cellqc.get("species") or base.stem.removeprefix("adata_qc.") or "unknown")
-            species = re.sub(r"[^A-Za-z0-9_-]+", "_", species)
-            libraries = [str(lib) for lib in cellqc.get("libraries", [])]
-        finally:
-            checkpoint.file.close()
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", "_".join(libraries)).strip("._-") or "dataset"
-        suffix = name[name.index(".processed."):] if ".processed." in name else ".h5ad"
-        species_name = f"{stem[:60]}.{species}{suffix}"
+        species, libraries = _cellqc_record(base, ad)
+        species = species or re.sub(r"[^A-Za-z0-9_-]+", "_", base.stem.removeprefix("adata_qc.")) or "unknown"
+        species_name = _named_after(name, libraries_stem(libraries, names), species)
+        libraries = [names.get(lib, lib) for lib in libraries]
         out = _export_checkpoint(workspace, species_name,
                                  {**(meta or {}), "species": species, "libraries": libraries,
                                   "what": f"dataset:{species}"}, base_path=base,

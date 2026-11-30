@@ -160,6 +160,8 @@ def make_tool_source_tool(get_catalog: "Callable[[], list[HarnessTool]] | None" 
         if name not in by_name:
             return {"error": f"unknown tool {name!r}", "available": sorted(by_name)}
         tool = by_name[name]
+        if (getattr(tool, "provider", None) or {}).get("provider") == "mcp":
+            return _mcp_documentation(tool, symbol=str(args.get("symbol", "")).strip())
         manifest = tool_catalog.manifest(name)
         fn = _implementation(tool, manifest)
 
@@ -251,7 +253,9 @@ def make_tool_source_tool(get_catalog: "Callable[[], list[HarnessTool]] | None" 
         "result surprises you, when a number will go into the report and you did not choose the "
         "parameter that produced it, or when a later step needs something this step may have "
         "silently truncated. Reading is free and cannot change the run; pair it with run_code to "
-        "recompute a suspicious quantity independently and compare.",
+        "recompute a suspicious quantity independently and compare. For an MCP tool (its "
+        "description starts with `MCP <server>:`) it returns the server's full documentation of the "
+        "tool instead: every parameter, the outputs and the known limits.",
         {"type": "object", "properties": {
             "tool": {"type": "string", "description": "name of the tool to read"},
             "symbol": {"type": "string",
@@ -260,6 +264,39 @@ def make_tool_source_tool(get_catalog: "Callable[[], list[HarnessTool]] | None" 
         _exec,
         reads_private_data=False, category="control",
     )
+
+
+def _mcp_documentation(tool: HarnessTool, *, symbol: str = "") -> dict[str, Any]:
+    """An MCP tool's reviewed documentation, in place of code this host does not have.
+
+    The tool runs in its server's pinned image, so its implementation is not readable here, and the
+    bridge's call wrapper (all ``inspect`` would find) says nothing about it. What is here is the
+    server's reviewed description in full: the model is sent only its short part on each turn, and
+    the page after it (every parameter, the outputs, the known limits) is what this returns."""
+    from .code_policy import model_written_code
+
+    provider = getattr(tool, "provider", None) or {}
+    if symbol:
+        return {"error": f"{tool.name!r} is an MCP tool: its code runs in the server's pinned image and "
+                         "has no symbols to read here. Call without `symbol` for its full documentation."}
+    # run_code is offered only where model-written code is on (code_policy); elsewhere a call to it
+    # is refused, so the note does not send the model there.
+    check = ("recompute the quantity with run_code and compare." if model_written_code() else
+             "say so, with what this documentation says the tool does.")
+    return {
+        "tool": tool.name,
+        "server": provider.get("server", "unknown"),
+        "version": provider.get("version", "unknown"),
+        "documentation": tool.documentation or tool.description,
+        "server_note": tool.server_note,
+        "declared_description": tool.description,
+        "declared_parameters": tool.parameters,
+        "defaults": _merge_defaults(tool.parameters, ""),
+        "note": ("This tool runs in its MCP server's pinned image; its code is not readable from here. "
+                 "`documentation` is the server's reviewed description of it in full, of which "
+                 "`declared_description` is the part sent with every turn. If a result looks wrong, "
+                 + check),
+    }
 
 
 # --- default extraction -------------------------------------------------------

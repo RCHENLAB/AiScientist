@@ -71,6 +71,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "export_result_dataset": ("aiscientist.tools._lib.result_dataset", "export"),
     "result_dataset_name": ("aiscientist.tools._lib.result_dataset", "result_name"),
     "RESULT_DATASET_POINTER": ("aiscientist.tools._lib.result_dataset", "POINTER"),
+    "qc_libraries_left_out": ("aiscientist.tools._lib.result_dataset", "libraries_left_out"),
+    "qc_libraries_stem": ("aiscientist.tools._lib.result_dataset", "libraries_stem"),
     # CellQC's complete result/ directory, kept with the run (run_cellqc writes the pointer)
     "CELLQC_RESULT_POINTER": ("aiscientist.tools._lib.result_dataset", "CELLQC_POINTER"),
     "cellqc_result_name": ("aiscientist.tools._lib.result_dataset", "cellqc_result_name"),

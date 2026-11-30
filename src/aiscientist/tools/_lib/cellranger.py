@@ -521,9 +521,12 @@ def cellranger_layout_hint(layout: "dict[str, Any] | None") -> str:
     bam = ("every library has its BAM" if layout["all_have_bam"] else
            "no BAM" if not any(lib["bam"] for lib in libs) else "some libraries have a BAM")
     folders = len(layout.get("datasets") or ())
-    together = (f" in {folders} attached folders; `run_cellqc` reads them all in one step, so plan "
-                "ONE `run_cellqc` over every library (not one per folder, and none left out unless "
-                "the user asked)" if folders > 1 else "")
+    # Not one per species either: staging run b0176a51aa7d planned the species "in separate CellQC
+    # runs", and each call replaced the previous one's checkpoint and result.
+    together = ((f" in {folders} attached folders" if folders > 1 else "")
+                + "; `run_cellqc` reads them all in one step and QCs each species on its own, so plan "
+                "ONE `run_cellqc` over every library (not one per folder or per species, and none "
+                "left out unless the user asked)" if len(libs) > 1 else "")
     return (
         f"INPUT is a 10x Cell Ranger delivery: {layout['n_libraries']} librar"
         f"{'y' if layout['n_libraries'] == 1 else 'ies'} ({names}){together} with raw AND filtered "

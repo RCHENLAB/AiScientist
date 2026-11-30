@@ -259,6 +259,10 @@ def _last_doc(events):
                  {"kind": "change", "text": "write them into the plan"}]),
     (LOOKUP_ZH, [{"kind": "lookup", "text": "再去找一下数据集"}, {"kind": "change", "text": "写进计划"}]),
     (LOOKUP_EN, None),     # the model's reading failed: the word lists still see the look-up
+    # The model read the whole reply as one look-up (staging, v0.4.26rc5): writing them into the plan
+    # is still a change.
+    (LOOKUP_EN, [{"kind": "lookup", "text": LOOKUP_EN}]),
+    (LOOKUP_ZH, [{"kind": "lookup", "text": LOOKUP_ZH}]),
 ])
 def test_a_look_up_writes_real_datasets_into_the_plan_and_never_the_reply(reply, reading):
     counts: dict = {}
@@ -498,3 +502,19 @@ def test_two_uploads_with_one_name_are_told_apart_by_their_id():
     # An edited name wins over the id left beside it.
     shared = [*rows, *CATALOGUE]
     assert plan_datasets.checker(shared)({"name": "HECA", "id": "bbbbbbbb"})[0]["source"] == "shared"
+
+
+@pytest.mark.parametrize("parts, kinds", [
+    ([{"kind": "lookup", "text": "look for the datasets again and write them into the plan"}],
+     ["lookup", "change"]),
+    ([{"kind": "lookup", "text": "再去找一下数据集，写进计划"}], ["lookup", "change"]),
+    ([{"kind": "lookup", "text": "which datasets do I have?"}], ["lookup"]),
+    ([{"kind": "lookup", "text": "look for the datasets and write them into the plan"},
+      {"kind": "change", "text": "use the snRNA file"}], ["lookup", "change"]),
+])
+def test_a_model_reading_of_a_look_up_that_asks_to_write_into_the_plan_has_a_change(parts, kinds):
+    from aiscientist.agents.plan_reply import parse_reading
+
+    reading = parse_reading(json.dumps({"parts": parts}), "reply")
+    assert reading is not None and reading.source == "model"
+    assert [p.kind for p in reading.parts] == kinds

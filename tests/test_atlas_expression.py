@@ -261,7 +261,7 @@ def test_atlas_flow_hints_use_all_configured_planner_names(release):
     server = replace(_SERVER, prefix="atlas_", aliases={"resolve_genes": "resolve", "write_report": "query_report"})
     runner = Runner()
     catalog = {t.name: t for t in build_mcp_tools(runner, make_run_in_environment_tool(runner), servers=(server,))}
-    description = catalog["atlas_resolve"].description
+    description = catalog["atlas_resolve"].server_note   # stated once per request, not per tool
     assert "atlas_resolve -> atlas_submit_query -> atlas_query_status -> atlas_get_summary" in description
     assert "atlas_plot_dotplot, atlas_plot_violin, atlas_plot_featureplot -> atlas_query_report" in description
     assert catalog["atlas_resolve"].executor({"genes": "LRAT"}, None)["status"] == "ok"

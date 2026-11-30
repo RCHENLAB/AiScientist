@@ -143,9 +143,9 @@ def cellqc_run(root: Path) -> Path:
 
 def plan_only_run(root: Path) -> Path:
     return make_run(root, {
-        "artifacts/plan/v01.yaml": version("revised", 1),
-        "artifacts/plan/v02.yaml": version("revised", 2),
-        "artifacts/plan/v03.yaml": version("cancelled", 3),
+        "artifacts/plan/v01.yaml": version("shown", 1, PLAN.replace("LRAT and RHO", "LRAT")),
+        "artifacts/plan/v02.yaml": version("shown", 2),
+        "artifacts/plan/v03.yaml": version("cancelled", 3),             # Cancel saves v02 again
         "artifacts/plan/current.json": '{"version": 3, "filename": "v03.yaml", "state": "cancelled"}',
         "artifacts/process/run_state.json": "{}",
         "artifacts/process/timing.jsonl": "{}\n",
@@ -212,7 +212,8 @@ def test_what_is_left_out_is_named_with_its_reason(tmp_path):
     assert why["artifacts/data/qc_metrics.json"] == "identical to results/tables/records/dataset_results.tsv"
     assert why["artifacts/extra/gene_expression/HRCA__RHO_LRAT/dotplot.png"] == "identical to results/figures/dotplot.png"
     assert folder.same_as["artifacts/extra/gene_expression/HRCA__RHO_LRAT/dotplot.png"] == "results/figures/dotplot.png"
-    assert (folder.plan_state, folder.plan_versions, folder.executed) == ("approved", 3, True)
+    # Two plans were drafted; v03 is v02 saved again when it was approved.
+    assert (folder.plan_state, folder.plan_versions, folder.executed) == ("approved", 2, True)
     # nothing of the run is unaccounted for: every file is in the report, is the plan, or has a reason
     placed = {e.origin for e in folder.entries} | set(why) | {"artifacts/report/summary.md", "artifacts/report/plan.md"}
     assert {p.relative_to(tmp_path / "6a9b4f99bbb5").as_posix() for p in (tmp_path / "6a9b4f99bbb5").rglob("*") if p.is_file()} <= placed
@@ -278,9 +279,9 @@ def test_a_plan_that_never_ran_is_reported_as_not_executed(tmp_path):
     assert R.build_report_folder(run, dest) == []
     assert tree(dest) == ["plan.md", "plan.yaml", "summary.md"]
     folder = R.plan_report_folder(run)
-    assert (folder.plan_state, folder.plan_versions, folder.executed) == ("cancelled", 3, False)
+    assert (folder.plan_state, folder.plan_versions, folder.executed) == ("cancelled", 2, False)
     md = (dest / "summary.md").read_text()
-    assert "This run was not executed: the plan was cancelled. 3 plan versions were drafted" in md
+    assert "This run was not executed: the plan was cancelled. 2 plan versions were drafted" in md
     assert "no analysis ran" in md and "Nothing was computed" in md
     assert R.PLAN_TRAILER not in (dest / "plan.yaml").read_text() and "_review" not in (dest / "plan.yaml").read_text()
 
@@ -547,6 +548,30 @@ def test_strip_ui_text_keeps_the_result_and_drops_the_lines_about_the_website():
     assert R.strip_ui_text("Nothing about the site here.") == "Nothing about the site here."
 
 
+def test_the_callers_redact_reaches_every_text_of_the_folder_and_nothing_else(tmp_path):
+    # RCHENLAB/AiScientist#152, item 5: the download showed a shared dataset's server path.
+    where = "/srv/shared-datasets/heca/v2026.11.1/"
+    run = make_run(tmp_path, {
+        "artifacts/report/plan.yaml": PLAN.replace("genes: [LRAT, RHO]", f"atlas: {where}HRCA.h5ad"),
+        "artifacts/report/summary.md": f"RHO marks rods in `{where}HRCA.h5ad`.\n",
+        "artifacts/report/report.md": f"# Report\n\n![umap](figures/umap.png) from {where}HRCA.h5ad\n",
+        "artifacts/data/dataset_summary.md": f"- dataset_path: {where}HRCA.h5ad\n",
+        "artifacts/data/dataset_results.json": json.dumps({"dataset_path": f"{where}HRCA.h5ad"}),
+        "artifacts/tables/a.csv": "a\n1\n",
+        "artifacts/figures/umap.png": f"PNG {where}".encode(),            # a binary file is never read
+    })
+    dest = tmp_path / "report"
+    assert R.build_report_folder(run, dest, redact=lambda t: t.replace(where, "…/")) == []
+    texts = {p: (dest / p).read_bytes() for p in tree(dest)}
+    assert [p for p, data in texts.items() if where.encode() in data] == ["results/figures/umap.png"]
+    assert "- dataset_path: …/HRCA.h5ad" in (dest / "results/extra/data/dataset_summary.md").read_text()
+    assert "dataset_path\t…/HRCA.h5ad" in (dest / "results/tables/records/dataset_results.tsv").read_text()
+    assert (dest / "results/report/report.md").read_text() == "# Report\n\n![umap](../figures/umap.png) from …/HRCA.h5ad\n"
+    assert "atlas: …/HRCA.h5ad" in (dest / "plan.yaml").read_text()
+    assert (dest / "results/tables/a.csv").stat().st_ino == (run / "artifacts/tables/a.csv").stat().st_ino
+    assert where in (run / "artifacts/data/dataset_summary.md").read_text()      # the run keeps its own
+
+
 def test_a_json_record_too_large_for_a_table_is_named_so(tmp_path, monkeypatch):
     run = make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN,
                               "artifacts/extra/big/values.json": json.dumps({"v": list(range(50))})})
@@ -583,9 +608,9 @@ def test_the_written_reports_links_lead_to_its_files_in_the_folder(tmp_path):
     md = (dest / "results/report/report.md").read_text()
     targets = re.findall(r"\]\(([^)\s]+)\)", md)
     assert targets == ["../figures/umap.png", "../figures/gene_expression/q1/dot.png",
-                       "../figures/gene_expression/q2/dot.png", "../tables/a.csv", "https://example.org/x",
-                       "figures/absent.png"]
+                       "../figures/gene_expression/q2/dot.png", "../tables/a.csv", "https://example.org/x"]
     assert all((dest / "results/report" / t).is_file() for t in targets[:4])
+    assert "absent.png" not in md                    # an image of nothing is not left to break
     # only the links change: the text is the PDF's
     assert "`figures/umap.png`" in md and md.startswith("# Report\n")
     assert (run / "artifacts/report/report.md").read_text() == report
@@ -602,3 +627,124 @@ def test_the_written_report_has_its_own_folder_and_leads_the_file_index(tmp_path
                           "results/tables/a.csv", "summary.md"]
     files = (dest / "summary.md").read_text().split("## Files")[1]
     assert files.index("`results/report/`") < files.index("`results/tables/`")
+
+
+# --- RCHENLAB/AiScientist#152, item 5: the short summary, the plans and the tools that ran ----------
+
+# The shape of the chat answer of run 1843e2dfdfe0 (v0.4.24), with made-up numbers: a table under a
+# "Table 1." heading, one paragraph per gene, a numbered list of limitations.
+ANSWER = (
+    "## Results\n\n### Table 1. Mean expression by cell type (CP10k)\n\n"
+    "| cell type | CRYAA | CRYAB |\n|---|---|---|\n| Lens fiber | 1200.5 | 800.2 |\n| Epithelium | 300.1 | 150.7 |\n\n"
+    "CRYAA is highest in lens fiber cells. " + "Its level falls towards the epithelium. " * 50 + "\n\n"
+    "CRYAB follows the same pattern at lower levels.\n\n"
+    "## Limitations\n\n1. The visual patterns above are descriptive.\n2. No statistical testing was done.\n"
+)
+
+
+def test_shorten_cuts_between_paragraphs_items_and_tables_never_inside_a_caption():
+    text = ANSWER.split("## Results\n\n", 1)[1].split("\n\n## Limitations")[0]
+    for limit in (12, 20, 40, 120):
+        cut = R.shorten(text, limit)
+        assert R.words(cut) <= limit
+        assert text.startswith(cut)                                      # as written, only shorter
+        assert not cut.endswith(("Table 1.", "### Table 1. Mean expression by cell type (CP10k)"))
+    # the heading and its caption stay one line; the table keeps its header and rule
+    assert R.shorten(text, 17) == ("### Table 1. Mean expression by cell type (CP10k)\n\n"
+                                   "| cell type | CRYAA | CRYAB |\n|---|---|---|\n| Lens fiber | 1200.5 | 800.2 |")
+    # a paragraph that does not fit ends the text: nothing after it is kept out of order
+    assert R.shorten(text, 60).endswith("| Epithelium | 300.1 | 150.7 |")
+    items = "1. First point here.\n2. Second point\n   continued.\n3. Third point."
+    assert R.shorten(items, 9) == "1. First point here.\n2. Second point\n   continued."
+    assert R.shorten("See Fig. 2. It is long enough to cut here. More text follows.", 10) == (
+        "See Fig. 2. It is long enough to cut here.")
+
+
+def test_a_long_answer_without_a_written_report_keeps_whole_paragraphs_and_its_limitations(tmp_path):
+    run = make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN, "artifacts/report/summary.md": ANSWER,
+                              "artifacts/tables/a.csv": "a\n1\n"})
+    assert not R.summary_fits(run)                                       # so the run has a model fit it
+    dest = tmp_path / "report"
+    assert R.build_report_folder(run, dest) == []
+    md = (dest / "summary.md").read_text()
+    key = md.split("## Key results\n\n")[1].split("\n\n## Method")[0]
+    assert "### Table 1. Mean expression by cell type (CP10k)\n\n| cell type" in key
+    assert "No statistical testing" not in key                          # said once, under Limitations
+    limits = md.split("## Limitations\n\n")[1].split("\n\n## Files")[0]
+    assert limits.startswith("1. The visual patterns above are descriptive.")
+    assert R.check_summary(md) == []
+
+
+def test_a_short_summary_fits_whole_and_a_fixed_format_report_alone_does_not(tmp_path):
+    run = make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN,
+                              "artifacts/report/summary.md": "RHO marks rods (15.8 CP10k).\n"})
+    assert R.summary_fits(run)
+    fixed = make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN,
+                                "artifacts/report/report.md": "# Report\n\nRHO marks rods.\n"}, "fixedformat1")
+    assert not R.summary_fits(fixed)
+    assert R.summary_fits(make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN}, "nothingyet1"))
+    # a narrative written earlier is not what decides whether the run's own summary fits
+    (run / "artifacts/report/narrative.md").write_text("## Key results\n\n" + "word " * 400)
+    assert R.summary_fits(run)
+
+
+def test_a_cancelled_plan_counts_each_plan_once_and_lists_its_tools_as_not_run(tmp_path):
+    run, dest = plan_only_run(tmp_path / "runs"), tmp_path / "report"
+    assert R.build_report_folder(run, dest) == []
+    md = (dest / "summary.md").read_text()
+    assert "Planned, not run: `resolve_genes`, `submit_query`." in md and "Plan steps used" not in md
+    # a plan cancelled as drafted is one plan, whatever version its decision saved
+    once = make_run(tmp_path, {"artifacts/plan/v01.yaml": version("shown", 1),
+                               "artifacts/plan/v02.yaml": version("cancelled", 2)}, "onceonly0001")
+    assert R.find_plan(once)[1:3] == ("cancelled", 1)
+
+
+def _calls(*rows: tuple[str, str]) -> str:
+    return "".join(json.dumps({"call": n, "tool": t, "status": s}) + "\n" for n, (t, s) in enumerate(rows, 1))
+
+
+VIOLIN_PLAN = PLAN.replace("tool: resolve_genes", "tool: query_status").replace("tool: submit_query", "tool: plot_violin")
+
+
+def test_the_tools_listed_are_the_tools_that_ran_and_the_plans_others_are_named_not_run(tmp_path):
+    # run 3a210fe6bc81: an incomplete follow-up whose plot_violin was never called
+    run = make_run(tmp_path, {
+        "artifacts/report/plan.yaml": VIOLIN_PLAN,
+        "artifacts/report/summary.md": "The query was not found.\n",
+        "artifacts/process/tool_calls.jsonl": _calls(("list_dir", "ok"), ("mcp_query_status", "error"),
+                                                     ("query_status", "error"), ("run_code", "unfinished")),
+        "artifacts/tables/a.csv": "a\n1\n"})
+    method = R.method_and_inputs(run, VIOLIN_PLAN)
+    # one tool under either name once, by the plan's name; a call that looks around is not a method
+    assert method[-2:] == ["Tools run: `query_status` (failed), `run_code` (did not finish).",
+                           "Planned, not run: `plot_violin`."]
+    assert not any("Plan steps used" in line or "list_dir" in line for line in method)
+    # before the call log (#121), the steps the run kept say the same
+    (run / "artifacts/process/tool_calls.jsonl").unlink()
+    (run / "artifacts/process/run_state.json").write_text(json.dumps({"rounds": [{"scientist_result": {
+        "steps": [{"tool": "query_status", "ok": False}, {"tool": "finish", "ok": True}]}}]}))
+    assert R.method_and_inputs(run, VIOLIN_PLAN)[-2:] == ["Tools run: `query_status` (failed).",
+                                                          "Planned, not run: `plot_violin`."]
+    assert R.tools_called(make_run(tmp_path, {"artifacts/report/plan.yaml": PLAN}, "norecord0001")) is None
+
+
+def test_the_plans_write_report_step_ran_when_the_run_has_its_written_report(tmp_path):
+    plan = VIOLIN_PLAN.replace("tool: plot_violin", "tool: write_report")
+    run = make_run(tmp_path, {"artifacts/report/plan.yaml": plan,
+                              "artifacts/process/tool_calls.jsonl": _calls(("query_status", "ok"))})
+    assert R.method_and_inputs(run, plan)[-1] == "Planned, not run: `write_report`."
+    (run / "artifacts/report/report.md").write_text("# Report\n")
+    assert R.method_and_inputs(run, plan)[-1] == "Tools run: `query_status`."
+
+
+LITERATURE_SUMMARY = (
+    "# Literature search\n\n**Question:** Which genes cause Usher syndrome?\n\n"
+    "USH2A is the most common cause [1].\n\n**References**\n\n- [1] A paper.\n\n"
+    "## How this was answered\n\nPubMed was searched.\n")
+
+
+def test_a_literature_answer_is_not_opened_by_its_question_again(tmp_path):
+    run = make_run(tmp_path, {"artifacts/report/summary.md": LITERATURE_SUMMARY,
+                              "artifacts/literature/papers.csv": "n,title\n1,A paper\n"})
+    key, _ = R.existing_summary_parts(run)
+    assert key.startswith("USH2A is the most common cause [1].") and "**Question:**" not in key

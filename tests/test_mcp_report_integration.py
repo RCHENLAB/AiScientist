@@ -41,7 +41,7 @@ def test_a_report_asked_for_on_an_atlas_plan_is_the_atlas_report_tool(release, w
     assert "write_report" not in catalog
     assert not rl._is_report_step(atlas_step) and not rl._is_report_busywork(atlas_step)
     assert rl._is_fixed_report_step(atlas_step) and not rl._is_fixed_report_step(resolve_step)
-    assert "atlas_write_report" in catalog["atlas_write_report"].description
+    assert "atlas_write_report" in catalog["atlas_write_report"].server_note
 
     def scientist(messages, _tools):
         if any(m.get("role") == "tool" for m in messages):

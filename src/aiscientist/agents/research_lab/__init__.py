@@ -223,6 +223,8 @@ from .tooling import (  # noqa: F401
     _known_tool_names,
     _names_tool,
     _planner_tool_description,
+    _planner_tool_settings,
+    _planner_tools_block,
     _primary_tool,
     _tool_ends_step,
     _tool_runs_on,
@@ -444,21 +446,6 @@ def _drafted_steps(raw: "str | None", key: str = "agenda") -> "dict[str, dict[st
     return out
 
 
-def _planner_tool_settings(tool: Any) -> str:
-    """The settings a tool takes, for the draft's tool list, so the PI can name a step's settings in
-    its structured steps: ``' Settings: min_genes (integer), flavor (string: seurat/cell_ranger)'``."""
-    props = (getattr(tool, "parameters", None) or {}).get("properties") or {}
-    bits = []
-    for name, spec in list(props.items())[:24]:
-        if not isinstance(spec, dict):
-            continue
-        kind = str(spec.get("type") or "any")
-        if spec.get("enum"):
-            kind += ": " + "/".join(map(str, spec["enum"][:8]))
-        bits.append(f"{name} ({kind})")
-    return (" Settings: " + ", ".join(bits) + ".") if bits else ""
-
-
 def _cannot_reason(raw: "str | None") -> str:
     """The reviser's ``{"cannot": "..."}``: why it could not carry the request out, ``''`` otherwise."""
     obj = _parse_verdict(raw or "")
@@ -549,6 +536,27 @@ def _budget_bonus(previous: "HarnessResult | None", attempts: int) -> int:
     if getattr(previous, "stop_reason", None) != "max_steps":
         return 0
     return RETRY_TURN_BONUS * attempts
+
+
+def _qc_libraries_chosen(step: str, rounds: "list[Any]") -> "list[str]":
+    """The libraries the latest attempt of ``step`` QC'd with successful CellQC calls that chose
+    them (``samples``), in call order; [] when that attempt made none, or made a call over every
+    library."""
+    for rnd in reversed(rounds or []):
+        get = rnd.get if isinstance(rnd, dict) else lambda key, r=rnd: getattr(r, key, None)
+        if get("step") != step:
+            continue
+        chosen: list[str] = []
+        for call in (get("scientist_result") or {}).get("steps") or []:
+            if (not isinstance(call, dict) or canonical_tool_name(call.get("tool")) != "run_cellqc"
+                    or not step_succeeded(call)):
+                continue
+            samples = (call.get("args") or {}).get("samples")
+            if not isinstance(samples, list) or not samples:
+                return []
+            chosen += [str(s) for s in samples if str(s) not in chosen]
+        return chosen
+    return []
 
 
 class _RunCancelled(BaseException):
@@ -4762,6 +4770,50 @@ class ResearchLab:
         # `auto` is right for every library (the tool reads each one), so it stays pinned.
         return {k: v for k, v in found.settings.items() if k in keys and str(v).lower() != "auto"}
 
+    def _qc_step_tool(self, step: str) -> "str | None":
+        """The CellQC tool ``step`` runs (``run_cellqc`` or its MCP name), or None."""
+        names = sorted(_declared_tools(step))
+        found = self._approved_plan.step_for(step) if self._approved_plan is not None else None
+        if found is not None and found.tool:
+            names.insert(0, found.tool)
+        return next((n for n in names if canonical_tool_name(n) == "run_cellqc"), None)
+
+    def _one_qc_call_note(self, step: str, pinned: "dict[str, dict[str, Any]]",
+                          rounds: "list[LabRound]") -> str:
+        """What the brief of a CellQC step over several libraries says about its calls: ONE call
+        over all of them, and after an attempt that QC'd only some, not a call for the rest. ''
+        for any other step, and when the approved plan chose the libraries (``samples``).
+
+        Staging run b0176a51aa7d (RCHENLAB/AiScientist#147, B1): two mouse libraries and a human
+        one, and a plan that said the species are QC'd in separate runs. The scientist sent one call
+        per species. A run_cellqc call ends its step's attempt (``ends_step``), so each attempt held
+        one species, the Critic sent each back for the libraries it left out, and the step failed
+        after three attempts although each library had been QC'd by one of them. Each call also
+        replaces the previous call's checkpoint and result directory: the dataset the run handed on
+        held one species."""
+        tool = self._qc_step_tool(step)
+        libs = self._bound_libraries()
+        if tool is None or len(libs) < 2:
+            return ""
+        settings = next((s for t, s in pinned.items() if canonical_tool_name(t) == "run_cellqc"), {})
+        if settings.get("samples"):
+            return ""    # the plan chose the libraries, and every call QCs exactly those
+        names = ", ".join(libs[:6]) + (" …" if len(libs) > 6 else "")
+        note = (f"This run's data holds {len(libs)} libraries ({names}). ONE `{tool}` call QCs all of "
+                "them, each species on its own: CellQC reads each library's species and runs each "
+                "species separately, with its own gene sets and its own result dataset. Make one call "
+                "over every library this step QCs (`samples` left out QCs all of them) and leave "
+                "`species` out. Do not split the libraries into one call per species: the step ends on "
+                "the first call that succeeds, and each call replaces the previous call's checkpoint "
+                "and result, so split calls leave libraries out of the step.")
+        covered = _qc_libraries_chosen(step, rounds)
+        rest = [lib for lib in libs if lib not in covered]
+        if covered and rest:
+            note += (f" Your previous attempt's call QC'd only {', '.join(covered)}. Do not add a call "
+                     f"for {', '.join(rest)} alone, which would replace that result: make ONE call "
+                     f"over all {len(libs)} libraries.")
+        return note
+
     def _check_plan_tooling(self, agenda: "list[str]", emit: EventFn,
                             already_reported: "set[str]") -> "list[str]":
         """Correct unambiguous tool-name typos in ``agenda`` and announce what is left.
@@ -4899,12 +4951,7 @@ class ResearchLab:
         # Every configured tool is checked, not only this run's: a tool whose input is missing may
         # not be registered for the run at all, and a preset pipeline's guidance still names it.
         input_gaps = missing_inputs(None, self.ctx.decisions)
-        tools_desc = "\n".join(
-            f"- {t.name}: {_planner_tool_description(t)}" + _planner_tool_settings(t)
-            + (f" [CANNOT RUN IN THIS CHAT: {input_gaps[t.name]} Do not plan it.]"
-               if t.name in input_gaps else "")
-            for t in self.scientist.catalog if t.name != "finish"
-        ) + "\n" + _REPORT_TOOL_LINE
+        tools_desc = _planner_tools_block(self.scientist.catalog, input_gaps)
         # A pre-selected research path STEERS the PI here (it does not bypass it): the PI
         # still drafts the agenda — adapting the guidance to this dataset — and plan mode
         # still lets the user shape the result, in natural language, before any tool runs.
@@ -5789,10 +5836,8 @@ class ResearchLab:
                 + ", ".join(libs[:6]) + (" …" if len(libs) > 6 else "") + "), and "
                 + ("that setting describes one library, so it is" if len(held) == 1
                    else "those settings describe one library, so they are")
-                + " NOT applied to every call. One call can QC libraries of several species: leave "
-                "`species` and `chemistry` out (or send \"auto\") and CellQC reads them from each "
-                "library and QCs each species on its own. Set a value only in a call whose libraries "
-                "it is true of.")
+                + " NOT applied to every call: leave `species` and `chemistry` out (or send "
+                "\"auto\") and CellQC reads them from each library.")
             key = plan_step if plan_step is not None else step
             said = getattr(self, "_per_library_said", None)
             if said is None:
@@ -5802,6 +5847,10 @@ class ResearchLab:
                 held_step = self._approved_plan.step_for(key)
                 emit({"type": "plan_setting_per_library", "tool": held_step.tool if held_step else "",
                       "settings": held, "libraries": libs})
+        one_call = "" if exact else self._one_qc_call_note(
+            plan_step if plan_step is not None else step, pinned, rounds)
+        if one_call:
+            parts.append(one_call)
         parts.append("Execute THIS step with the tools, then call `finish` with what you found for this step.")
         brief = "\n\n".join(parts)
         emit({"type": "scientist_start", "step": step, "specialist": specialist.name})

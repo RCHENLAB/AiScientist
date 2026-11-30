@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from aiscientist.reporting.verification import build_verification, manuscript_note
+from aiscientist.reporting.verification import build_verification
 
 
 def _art(tmp_path: Path) -> Path:
@@ -104,7 +104,6 @@ def test_a_step_kept_without_review_is_named_not_counted_as_reviewed(tmp_path):
             in md)
     assert "accepted with reservations" not in md and "accepted by the reviewer" not in md
     assert s["steps_unreviewed"] == 1 and s["steps_reserved"] == 0 and s["steps_incomplete"] == 0
-    assert "1 step(s) were kept without a review" in manuscript_note(s)
 
 
 def test_identifiers_years_and_references_are_not_checked(tmp_path):
@@ -112,13 +111,6 @@ def test_identifiers_years_and_references_are_not_checked(tmp_path):
             "## References\n1. Smith 2020, 12,345 cells.\n")
     _, s = _statement(tmp_path, body)
     assert s["numbers_checked"] == 0
-
-
-def test_the_manuscript_carries_a_short_summary(tmp_path):
-    _, s = _statement(tmp_path, "Only 37 cells carried Best2, and 83.8% of those were in Muller glia.\n")
-    note = manuscript_note(s)
-    assert note.startswith("## Verification") and "report/verification.md" in note
-    assert "did not complete" in note and "not checked against published literature" in note
 
 
 def test_a_count_of_one_is_grammatical_and_a_short_report_has_no_discussion(tmp_path):
@@ -134,19 +126,6 @@ def test_a_count_of_one_is_grammatical_and_a_short_report_has_no_discussion(tmp_
     assert "- The one planned step completed and was accepted by the reviewer." in md
     assert "Discussion" not in md
     assert "- Nothing in the report was checked against published literature (none)." in md
-    note = manuscript_note(s)
-    assert ("Of 1 number checked, 0 appear in a result table or tool output, 1 is arithmetic on one "
-            "table (listed there with its formula)") in note
-    assert "Nothing in the report was checked against published literature." in note
-    wrong = manuscript_note({"numbers_checked": 2, "numbers_inconsistent": 1})
-    assert "1 percentage does not match the counts stated beside it" in wrong
-
-
-def test_the_gateway_places_the_note_before_references():
-    from aiscientist.gateway.app import _insert_verification_note
-    md = "# T\n\nBody.\n\n## References\n\n1. X\n"
-    out = _insert_verification_note(md, {"numbers_checked": 3, "numbers_exact": 3})
-    assert out.index("## Verification") < out.index("## References")
 
 
 def test_a_mostly_unassigned_annotation_is_called_unreliable(tmp_path):
@@ -156,7 +135,6 @@ def test_a_mostly_unassigned_annotation_is_called_unreliable(tmp_path):
         "1": {"cell_type": "Rod photoreceptor", "n_cells": 6000, "canonical_markers_enriched": ["Rho"]}}))
     md, s = build_verification(art, "No numbers.\n", [], [], {"citations": []})
     assert "WARNING: 9,000 of 15,000 cells (60.0%) are unassigned" in md
-    assert "not reliable" in manuscript_note(s)
 
 
 def test_a_change_stated_in_the_sentence_is_derived_and_random_count_pairs_are_not(tmp_path):
@@ -180,7 +158,6 @@ def test_numeric_coincidence_remains_visible_without_claiming_semantic_validatio
     md, summary = build_verification(tmp_path, "ARR3 was detected in 2.3% of cells.", rounds=rounds)
     assert summary["numbers_derived"] == 1  # unchanged algorithm, not a corrected scientific match
     assert "n_preserved" in md and "ARR3" in md
-    for text in (md, manuscript_note(summary)):
-        assert "does not verify a sentence's scientific meaning" in text
-        assert "Coincidental matches can point to unrelated outputs" in text
-        assert "source field, group, unit and meaning" in text
+    assert "does not verify a sentence's scientific meaning" in md
+    assert "Coincidental matches can point to unrelated outputs" in md
+    assert "source field, group, unit and meaning" in md

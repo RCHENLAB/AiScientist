@@ -115,8 +115,9 @@ class RetigeneAdapter:
         search = " / ".join(planner_name(n) for n in ("search_sentences", "search_passages"))
         tables = ", ".join(planner_name(n) for n in ("get_genes", "get_evidence", "evaluate"))
         lookups = " / ".join(planner_name(n) for n in ("get_gene", "find_genes"))
-        # Appended to each of the server's tool descriptions, so every word here is sent on every
-        # Scientist turn twelve times over (RCHENLAB/AiScientist issue 155): keep it this short.
+        # The server's note: stated once in the Scientist's system prompt and once in the planner's
+        # tool list whenever one of its tools is offered (research_harness.server_notes), so every
+        # word here is sent on every such turn: keep it this short.
         self.description = (
             f" RetiGene's own record of a gene (status, inheritance, phenotypes, diseases, key papers): "
             f"{lookups}, exact, no model call. What the papers say: {search} -> "

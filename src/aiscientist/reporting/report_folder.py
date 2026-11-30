@@ -18,8 +18,9 @@ without changing them, the folder a researcher takes away (RCHENLAB/AiScientist 
 
 Everything is decided from the files of ``<run>/artifacts`` and ``<run>/result``; nothing is run
 again. The summary's two written parts (key results and limitations) are the ones a model wrote for
-the run when the report was asked for (:func:`write_narrative`, one call, kept with the run);
-otherwise they are taken from the run's existing summary. Building the folder calls no model.
+the run when it ended (:func:`write_narrative`, one call, kept with the run): for a written report
+always, for any other run when its own summary would not fit whole (:func:`summary_fits`).
+Otherwise they are taken from the run's own summary. Building the folder calls no model.
 
     folder = plan_report_folder(run_dir)        # what goes where, what is left out and why
     problems = build_report_folder(run_dir, dest)   # writes ``dest``; an empty list means valid
@@ -37,7 +38,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import yaml
 
@@ -74,6 +75,10 @@ _CATEGORY_ORDER = {"cellqc": 0, "datasets": 1, "figures": 2, "tables": 3, "repor
 # A JSON record larger than this is not carried into a table. It is not put in the folder as JSON
 # either (the folder has none): the summary's "Files" names it, so it is never left out silently.
 JSON_LIMIT = 20_000_000
+# The text results whose words :func:`build_report_folder`'s ``redact`` reads (a larger file, or
+# any other kind, is linked as it is).
+TEXT_SUFFIXES = {".md", ".markdown", ".txt", ".tsv", ".csv", ".html", ".htm", ".tex", ".bib", ".svg"}
+TEXT_LIMIT = 20_000_000
 # What an MCP call wrote: ``artifacts/extra/mcp/<server>/<call>/<kind>/<path>`` (``kind`` is
 # figures, tables, data or result), its JSON record beside them, and a copy of that record per task.
 MCP_PREFIX = ("artifacts", "extra", "mcp")
@@ -108,7 +113,7 @@ class ReportFolder:
     too_large: list[tuple[str, int]] = field(default_factory=list)      # JSON records over JSON_LIMIT: (path, bytes)
     same_as: dict[str, str] = field(default_factory=dict)               # run-relative path -> dest kept
     plan_state: str = "none"           # approved | draft | cancelled | spec | none
-    plan_versions: int = 0
+    plan_versions: int = 0             # plans drafted; a decision's copy of a plan is not one more
     executed: bool = False             # the run produced at least one result
     notes: list[str] = field(default_factory=list)
 
@@ -340,9 +345,22 @@ def _version_state(text: str) -> str:
     return str(review.get("state") or "")
 
 
+def _distinct_plans(versions: list[Path]) -> int:
+    """How many plans the versions hold. Approving or cancelling a plan saves it again as a new
+    version with its decision; that copy is the same plan, not one more (RCHENLAB/AiScientist#152)."""
+    n, before = 0, None
+    for path in versions:
+        text = path.read_text(encoding="utf-8")
+        plan = _strip_trailer(text)
+        if before is None or plan != before or _version_state(text) not in ("approved", "cancelled"):
+            n += 1
+        before = plan
+    return n
+
+
 def find_plan(run_dir: Path) -> tuple[str, str, int, str]:
-    """``(plan yaml text, state, number of versions, run-relative origin)``. The approved plan is
-    ``report/plan.yaml`` when the run wrote it, else the version ``current.json`` names when that
+    """``(plan yaml text, state, number of plans drafted, run-relative origin)``. The approved plan
+    is ``report/plan.yaml`` when the run wrote it, else the version ``current.json`` names when that
     one was approved. A run that never had a plan approved gives its latest draft with the state
     its last version was left in (``draft`` or ``cancelled``), so that a report can say so. A
     curation has no plan document; the task spec the researcher approved stands in for it."""
@@ -354,23 +372,24 @@ def find_plan(run_dir: Path) -> tuple[str, str, int, str]:
             plan_dir = cand
             versions = sorted(p for p in cand.glob("v*.yaml") if p.is_file() and not p.is_symlink())
             break
+    drafted = _distinct_plans(versions)
     approved = art / "report" / "plan.yaml"
     if approved.is_file() and not approved.is_symlink():
-        return (_strip_trailer(approved.read_text(encoding="utf-8")), "approved", len(versions),
+        return (_strip_trailer(approved.read_text(encoding="utf-8")), "approved", drafted,
                 "artifacts/report/plan.yaml")
     if plan_dir is not None and versions:
         current = _read_json(plan_dir / "current.json") or {}
         named = plan_dir / str(current.get("filename") or "")
         if current.get("state") == "approved" and named in versions:
-            return (_strip_trailer(named.read_text(encoding="utf-8")), "approved", len(versions),
+            return (_strip_trailer(named.read_text(encoding="utf-8")), "approved", drafted,
                     named.relative_to(run_dir).as_posix())
         for path in reversed(versions):
             text = path.read_text(encoding="utf-8")
             if _version_state(text) == "approved":
-                return _strip_trailer(text), "approved", len(versions), path.relative_to(run_dir).as_posix()
+                return _strip_trailer(text), "approved", drafted, path.relative_to(run_dir).as_posix()
         last = versions[-1].read_text(encoding="utf-8")
         state = _version_state(last) or str(current.get("state") or "") or "draft"
-        return (_strip_trailer(last), "cancelled" if state == "cancelled" else "draft", len(versions),
+        return (_strip_trailer(last), "cancelled" if state == "cancelled" else "draft", drafted,
                 versions[-1].relative_to(run_dir).as_posix())
     specs = sorted(p for p in art.glob("*/task_spec.json") if p.is_file() and not p.is_symlink())
     if len(specs) == 1:
@@ -555,26 +574,105 @@ def words(text: str) -> int:
     return len(re.findall(r"[A-Za-z0-9][A-Za-z0-9.,%'’/-]*", text))
 
 
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_HEADING = re.compile(r"^#{1,6}\s")
+# A full stop that does not end a sentence: after a label and its number ("Table 1.", "Fig. 2."),
+# a numbered list's marker ("1."), or a short abbreviation ("e.g.", "vs.").
+_NOT_A_SENTENCE_END = re.compile(
+    r"(?:\b(?:Table|Tables|Fig|Figs|Figure|Figures|Step|Steps|Section|Panel|No|Supplementary)\.?\s*[A-Z]?\d+[A-Za-z]?\."
+    r"|^\s*(?:#{1,6}\s+)?(?:[-*+]\s+)?\d+[.)]"
+    r"|\b(?:e\.g|i\.e|vs|cf|approx|et al|Fig|Figs|No|Dr|St|ca)\.)$")
+
+
+def _units(text: str) -> list[tuple[str, str]]:
+    """``text`` as the pieces a summary may be cut between, each with the separator before it
+    (a blank line or a line break): a paragraph, a list item with its continuation lines, or a
+    table. A heading is one piece with what follows it, so it never ends the text on its own."""
+    pieces: list[tuple[str, str, list[str]]] = []          # (separator, kind, lines)
+    gap = False
+    for line in text.splitlines():
+        if not line.strip():
+            gap = True
+            continue
+        kind = ("heading" if _HEADING.match(line) else "item" if _LIST_ITEM.match(line)
+                else "table" if line.lstrip().startswith("|") else "para")
+        last = pieces[-1] if pieces else None
+        if last and not gap and ((kind == last[1] and kind in ("para", "table"))
+                                 or (last[1] == "item" and kind == "para")):
+            last[2].append(line)                           # the same paragraph, table or list item
+        else:
+            pieces.append(("\n\n" if gap else "\n", kind, [line]))
+        gap = False
+    units: list[tuple[str, str]] = []
+    pending: tuple[str, str] | None = None                 # headings waiting for what follows them
+    for sep, kind, lines in pieces:
+        body = "\n".join(lines)
+        if pending is not None:
+            sep, body = pending[0], pending[1] + sep + body
+            pending = None
+        if kind == "heading":
+            pending = (sep, body)
+            continue
+        units.append((sep, body))
+    if pending is not None:
+        units.append(pending)
+    return units
+
+
+def _sentence_cut(text: str, limit: int) -> str:
+    """The longest start of ``text`` that ends a sentence and has at most ``limit`` words, or ""."""
+    best = ""
+    for m in re.finditer(r"[.!?](?=\s|$)", text):
+        head = text[: m.end()]
+        if _NOT_A_SENTENCE_END.search(head.rsplit("\n", 1)[-1]):
+            continue
+        if words(head) > limit:
+            break
+        best = head
+    return best.rstrip()
+
+
+def _line_cut(text: str, limit: int) -> str:
+    """The longest start of ``text`` in whole lines with at most ``limit`` words that ends neither
+    on a heading nor on a table's header row (whose rule line would be lost), or ""."""
+    lines = text.splitlines()
+    best = ""
+    for i in range(1, len(lines) + 1):
+        head = "\n".join(lines[:i])
+        if words(head) > limit:
+            break
+        last, after = lines[i - 1], (lines[i] if i < len(lines) else "")
+        if _HEADING.match(last) or not last.strip() or re.match(r"^\s*\|?[\s:|-]+\|?\s*$", after) and "-" in after:
+            continue
+        best = head
+    return best.rstrip()
+
+
 def shorten(text: str, limit: int) -> str:
-    """``text`` cut to at most ``limit`` words at the end of a sentence, line or list item."""
+    """``text`` cut to at most ``limit`` words between its paragraphs, list items and tables, kept
+    as they were written (RCHENLAB/AiScientist#152). Only when the first of them alone is too long
+    is it cut inside: at the end of a sentence ("Table 1." and a list's "1." end none), else after a
+    whole line (a table keeps its header and rule), else at a word, with " …"."""
     text = text.strip()
     if limit <= 0:
         return ""
     if words(text) <= limit:
         return text
-    pieces = re.split(r"(?<=[.!?])\s+|\n+", text)
-    out: list[str] = []
-    for piece in pieces:
-        if not piece.strip():
-            continue
-        if words("\n".join(out + [piece])) > limit:
+    out = ""
+    for sep, unit in _units(text):
+        candidate = out + sep + unit if out else unit
+        if words(candidate) > limit:
+            if out:
+                return out
+            cut = _sentence_cut(unit, limit) or _line_cut(unit, limit)
+            if cut:
+                return cut
             break
-        out.append(piece.strip())
-    if not out:                                         # one long sentence: cut it at the word
-        found = list(re.finditer(r"[A-Za-z0-9][A-Za-z0-9.,%'’/-]*", text))
-        return text[: found[limit - 1].end()].rstrip(",;:") + " …"
-    joined = "\n".join(out) if any(p.startswith(("-", "*", "|")) for p in out) else " ".join(out)
-    return joined
+        out = candidate
+    if out:
+        return out
+    found = list(re.finditer(r"[A-Za-z0-9][A-Za-z0-9.,%'’/-]*", text))
+    return text[: found[limit - 1].end()].rstrip(",;:") + " …"
 
 
 def _section(md: str, *titles: str) -> str:
@@ -594,14 +692,37 @@ def _section(md: str, *titles: str) -> str:
     return "\n".join(body).strip()
 
 
-def existing_summary_parts(run_dir: Path) -> tuple[str, str]:
+def _without_sections(md: str, *titles: str) -> str:
+    """``md`` without the sections whose heading is one of ``titles`` (heading and body)."""
+    wanted = {t.lower() for t in titles}
+    out, level = [], 0
+    for line in md.splitlines():
+        m = re.match(r"^(#{1,6})\s+(.*?)\s*#*$", line)
+        if m:
+            if level and len(m.group(1)) <= level:
+                level = 0
+            if not level and m.group(2).strip().lower() in wanted:
+                level = len(m.group(1))
+                continue
+        if not level:
+            out.append(line)
+    return "\n".join(out)
+
+
+# The question as a run's own summary states it (a literature answer opens with it). The short
+# summary has a section for it, so it is not said again under Key results.
+_QUESTION_LINE = re.compile(r"^\s*\*\*Question:?\*\*:?\s.*$")
+
+
+def existing_summary_parts(run_dir: Path, *, narrative: bool = True) -> tuple[str, str]:
     """``(key results, limitations)`` as the run has them: the narrative a model wrote for the report
-    (``report/narrative.md``), else from the summary the run wrote: its abstract (or the whole of a
-    short summary) and its limitations section, or its warning lines."""
+    (``report/narrative.md``; not read when ``narrative`` is False), else from the summary the run
+    wrote: its abstract (or the whole of a short summary, less the question it repeats) and its
+    limitations section, or its warning lines."""
     report = Path(run_dir) / "artifacts" / "report"
-    narrative = report / NARRATIVE_NAME
-    if narrative.is_file() and not narrative.is_symlink():
-        md = narrative.read_text(encoding="utf-8", errors="replace")
+    written = report / NARRATIVE_NAME
+    if narrative and written.is_file() and not written.is_symlink():
+        md = written.read_text(encoding="utf-8", errors="replace")
         key, limits = _section(md, "Key results"), _section(md, "Limitations")
         if key:
             return strip_ui_text(key), strip_ui_text(limits)
@@ -611,7 +732,9 @@ def existing_summary_parts(run_dir: Path) -> tuple[str, str]:
     md = path.read_text(encoding="utf-8", errors="replace")
     key = _section(md, "Abstract", "Key results", "Summary", "Results")
     if not key:
-        key = "\n".join(line for line in md.splitlines() if not re.match(r"^#{1,6}\s", line)).strip()
+        # The whole summary, less its headings, the question and its limitations (said below).
+        key = "\n".join(line for line in _without_sections(md, "Limitations", "Caveats").splitlines()
+                        if not re.match(r"^#{1,6}\s", line) and not _QUESTION_LINE.match(line)).strip()
     limits = _section(md, "Limitations", "Caveats")
     if not limits:
         warned = [line for line in md.splitlines() if "⚠" in line]
@@ -757,6 +880,109 @@ def write_narrative(complete_fn: Any, run_dir: Path, question: str = "",
     return parts
 
 
+def summary_fits(run_dir: Path) -> bool:
+    """Whether the run's own summary goes into the short summary whole, nothing cut: then no model
+    has to write the two parts for it (:func:`write_narrative`). False when the run has no summary
+    of its own but recorded an answer elsewhere (a report in an MCP server's fixed format)."""
+    run_dir = Path(run_dir)
+    key, limits = existing_summary_parts(run_dir, narrative=False)
+    if not key.strip():
+        return not narrative_source(run_dir).strip()
+    plan_text = find_plan(run_dir)[0]
+    doc = _plan_doc(plan_text)
+    question = str(doc.get("request") or doc.get("question") or doc.get("task") or "")
+    limits_room, key_room = _rooms(question, method_and_inputs(run_dir, plan_text), limits)
+    return words(limits or "None recorded.") <= limits_room and words(key) <= key_room
+
+
+# Tools a step calls to look around (read a file, list a folder) or to end its turn: not part of
+# the method, so not listed with the tools a run ran.
+_HOUSEKEEPING_TOOLS = frozenset({"finish", "read_text", "stat_path", "list_dir", "find_files", "disk_usage",
+                                 "describe_environment", "read_tool_source", "read_skill_reference",
+                                 "search_skills"})
+# The plan's write-up step: the application writes the report; no tool call records it.
+REPORT_TOOL = "write_report"
+
+
+def _bare_tool(name: str) -> str:
+    """A tool's name without the prefix the run gave an MCP server's tool (``mcp_run_cellqc``)."""
+    return re.sub(r"^mcp_+(?:[A-Za-z0-9-]+__)?", "", str(name or ""))
+
+
+def tools_called(run_dir: Path) -> list[tuple[str, str]] | None:
+    """The tools the run called, in the order of their first call, each with how its calls ended:
+    ``ok`` when one succeeded, else ``failed`` or ``did not finish``. Read from
+    ``process/tool_calls.jsonl`` (every call, since RCHENLAB/AiScientist#121), else from the steps
+    ``process/run_state.json`` keeps. None when the run kept neither record."""
+    process = Path(run_dir) / "artifacts" / "process"
+    calls: list[tuple[str, str]] = []
+    log = process / "tool_calls.jsonl"
+    if log.is_file() and not log.is_symlink():
+        try:
+            for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("tool"):
+                    calls.append((str(rec["tool"]), str(rec.get("status") or "")))
+        except OSError:
+            return None
+    else:
+        state = _read_json(process / "run_state.json")
+        rounds = state.get("rounds") if isinstance(state, dict) else None
+        if not isinstance(rounds, list):
+            return None
+        for r in rounds:
+            steps = ((r.get("scientist_result") or {}).get("steps") or []) if isinstance(r, dict) else []
+            for step in steps:
+                if isinstance(step, dict) and step.get("tool"):
+                    calls.append((str(step["tool"]), "ok" if step.get("ok") else "error"))
+    ended: dict[str, set[str]] = {}
+    for tool, status in calls:
+        ended.setdefault(tool, set()).add(status)
+    return [(tool, "ok" if "ok" in how else "failed" if "error" in how else "did not finish")
+            for tool, how in ended.items()]
+
+
+def _tool_lines(run_dir: Path, plan_text: str, folder: ReportFolder | None) -> list[str]:
+    """What the summary says of the tools: the tools the run called (one that never succeeded says
+    so), and the plan's tools it never called. A plan that was not approved ran nothing. A run that
+    kept no record of its calls (before RCHENLAB/AiScientist#121) lists its plan's tools as before."""
+    planned: list[str] = []
+    for step in _plan_doc(plan_text).get("steps") or []:
+        if isinstance(step, dict) and step.get("tool") and str(step["tool"]) not in planned:
+            planned.append(str(step["tool"]))
+    if folder is not None and folder.plan_state in ("draft", "cancelled"):
+        return ["Planned, not run: " + ", ".join(f"`{t}`" for t in planned) + "."] if planned else []
+    called = tools_called(run_dir)
+    if called is None:
+        return ["Plan steps used: " + ", ".join(f"`{t}`" for t in planned) + "."] if planned else []
+    as_planned = {_bare_tool(t): t for t in planned}
+    rank = {"ok": 0, "failed": 1, "did not finish": 2}
+    merged: dict[str, tuple[str, str]] = {}            # one tool under either of its names, once
+    for tool, how in called:
+        if tool in _HOUSEKEEPING_TOOLS:
+            continue
+        bare = _bare_tool(tool)
+        was = merged.get(bare)
+        merged[bare] = (was[0] if was else as_planned.get(bare, tool),
+                        min(how, was[1], key=rank.__getitem__) if was else how)
+    ran = list(merged.values())
+    done = set(merged)
+    report = Path(run_dir) / "artifacts" / "report" / "report.md"
+    if report.is_file() and REPORT_TOOL in as_planned:
+        done.add(REPORT_TOOL)
+    lines = []
+    if ran:
+        lines.append("Tools run: " + ", ".join(f"`{t}`" + ("" if how == "ok" else f" ({how})")
+                                               for t, how in ran) + ".")
+    not_run = [t for t in planned if _bare_tool(t) not in done]
+    if not_run:
+        lines.append("Planned, not run: " + ", ".join(f"`{t}`" for t in not_run) + ".")
+    return lines
+
+
 def method_and_inputs(run_dir: Path, plan_text: str = "", folder: ReportFolder | None = None) -> list[str]:
     """What ran, on what, as the run recorded it: the shared datasets with their versions, the
     skills and MCP servers with theirs, the tools of the plan's steps, the application version.
@@ -790,12 +1016,7 @@ def method_and_inputs(run_dir: Path, plan_text: str = "", folder: ReportFolder |
                if isinstance(s, dict) and s.get("name")]
     if servers:
         lines.append("MCP servers: " + ", ".join(servers) + ".")
-    tools: list[str] = []
-    for step in _plan_doc(plan_text).get("steps") or []:
-        if isinstance(step, dict) and step.get("tool") and step["tool"] not in tools:
-            tools.append(str(step["tool"]))
-    if tools:
-        lines.append("Plan steps used: " + ", ".join(f"`{t}`" for t in tools) + ".")
+    lines += _tool_lines(run_dir, plan_text, folder)
     app = manifest.get("app") if isinstance(manifest.get("app"), dict) else {}
     if app.get("tag"):
         lines.append(f"AiScientist {app['tag']}.")
@@ -838,6 +1059,16 @@ def _link(dest: str) -> str:
     return "/".join(re.sub(r"[ ()]", lambda m: f"%{ord(m.group()):02X}", part) for part in dest.split("/"))
 
 
+def _rooms(question: str, method: list[str], limitations: str) -> tuple[int, int]:
+    """``(words for Limitations, words for Key results)`` in a summary with this question, method
+    and limitations: what NARRATIVE_WORD_LIMIT leaves once the fixed parts are counted."""
+    question = shorten(" ".join((question or "").split()) or "Not recorded with this run.", 60)
+    method_text = "\n".join(f"- {line}" for line in method) or "- No method record was kept with this run."
+    fixed = words(question) + words(method_text) + sum(words(t) for t in SUMMARY_SECTIONS[:-1])
+    room = max(40, NARRATIVE_WORD_LIMIT - fixed)
+    return max(15, room // 4), max(20, room - words(limitations or "None recorded."))
+
+
 def compose_summary(folder: ReportFolder, *, question: str, key_results: str, limitations: str,
                     method: list[str]) -> str:
     """The summary in its fixed form. The words outside "Files" are kept to NARRATIVE_WORD_LIMIT by
@@ -855,11 +1086,10 @@ def compose_summary(folder: ReportFolder, *, question: str, key_results: str, li
         limitations = limitations or "Nothing was computed, so nothing can be concluded from this run."
     method_text = "\n".join(f"- {line}" for line in method) or "- No method record was kept with this run."
     question = shorten(question, 60)
-    fixed = words(question) + words(method_text) + sum(words(t) for t in SUMMARY_SECTIONS[:-1])
-    room = max(40, NARRATIVE_WORD_LIMIT - fixed)
-    limitations = shorten(limitations or "None recorded.", max(15, room // 4))
+    limits_room, _ = _rooms(question, method, "")
+    limitations = shorten(limitations or "None recorded.", limits_room)
     key_results = shorten(key_results or "No summary of results was recorded with this run.",
-                          max(20, room - words(limitations)))
+                          _rooms(question, method, limitations)[1])
     body = {"Question": question, "Key results": key_results, "Method and inputs": method_text,
             "Limitations": limitations, "Files": files_index(folder) or "No files."}
     out = [f"# Report of run {folder.run_id}", ""]
@@ -908,33 +1138,120 @@ def rewrite_links(md: str, folder: ReportFolder) -> str:
     return _MD_CODE.sub(lambda m: f"`{new_path(m.group(1)) or m.group(1)}`" if "/" in m.group(1) else m.group(0), md)
 
 
+# A whole link or image of a written report: ``[text](target)`` or ``![alt](target){attributes}``.
+# The text may hold one level of brackets ("… cells [n = 5]").
+_MD_FULL_LINK = re.compile(r"(!?)\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\(<?([^)\s>]+)>?\)(\{[^}\n]*\})?")
+# A figure: an image alone on its line, which pandoc prints with its alt text as the caption.
+_FIGURE_LINE = re.compile(r"^[ \t]*!\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\(<?([^)\s>]+)>?\)"
+                          r"(?:\{[^}\n]*\})?[ \t]*$")
+# A caption's own label: "Figure 2.", "**Fig. 2:**", "[Figure 2 — …", never "Figure 2 shows".
+_FIGURE_LABEL = re.compile(r"^[\s*_\[]*(?:figure|fig\.?)\s+(S?\d{1,3}[a-z]?)\s*(?:[.:]|[—–-](?:\s|$))", re.I)
+
+
+def _bare(text: str) -> str:
+    return re.sub(r"[*_\[\]]", "", text).strip().rstrip(".").strip()
+
+
+def _caption_line(line: str, alt: str, *, after: bool, adjacent: bool) -> bool:
+    """Whether ``line``, next to a figure whose alt text is ``alt``, is that figure's caption written
+    out again: the same words, or a "Figure N." line with the figure's own number. A labelled line
+    after a figure without a number of its own is its caption only when nothing is between them."""
+    text = line.strip()
+    if not text or text.startswith(("#", "|", "!", "-", ">")):
+        return False
+    if _bare(text) and _bare(text) == _bare(alt):
+        return True
+    label, own = _FIGURE_LABEL.match(text), _FIGURE_LABEL.match(alt.strip())
+    if label is None:
+        return False
+    if own is not None:
+        return label.group(1).lower() == own.group(1).lower()
+    return after and adjacent
+
+
 def report_markdown_links(md: str, folder: ReportFolder, at: str) -> str:
     """A written report's Markdown, its links (named from the run's folder, as the renderer reads
-    them) pointing at those files in the report folder, from ``at``, where the report is kept. Only
-    the links change: its text is the PDF's, quoted paths included."""
+    them) pointing at those files in the report folder, from ``at``, where the report is kept.
+
+    A link to a file the folder does not hold (a workflow schematic, a process record, a file that
+    does not exist) would lead nowhere there (RCHENLAB/AiScientist#152): a figure of one is taken out
+    with the caption written beside it, an image inside a line is taken out, and a link keeps its
+    words without the link. The PDF and DOCX beside it are the run's as they were rendered. Nothing
+    else changes: its text is the PDF's, quoted paths included."""
     base = PurePosixPath(at).parent.as_posix()
 
-    def new_link(m: "re.Match[str]") -> str:
-        old = m.group(2)
-        if re.match(r"^[a-z][a-z0-9+.-]*:|^#|^/", old):
-            return m.group(0)
-        rel = old.strip().lstrip("./")
+    def where(old: str) -> str | None:
+        """The link to ``old`` from ``at``; None when it leads to nothing in the folder; ``old``
+        itself for a web link or an anchor."""
+        if re.match(r"^[a-z][a-z0-9+.-]*:|^#", old):
+            return old
+        if old.startswith("/"):
+            return None                     # a path of the host that wrote it
+        path, hashmark, anchor = old.partition("#")
+        rel = re.sub(r"%([0-9A-Fa-f]{2})", lambda x: chr(int(x.group(1), 16)), path).strip().lstrip("./")
         for cand in (f"artifacts/{rel}", f"artifacts/extra/{rel}", f"result/{rel}", f"artifacts/report/{rel}"):
             dest = folder.dest_of(cand)
             if dest:
-                return m.group(1) + _link(posixpath.relpath(dest, base)) + m.group(3)
-        return m.group(0)
+                return _link(posixpath.relpath(dest, base)) + hashmark + anchor
+        return None
 
-    return _MD_LINK.sub(new_link, md)
+    # 1. A figure that leads nowhere goes, with its caption if the writer put one beside it.
+    lines = md.split("\n")
+    drop: set[int] = set()
+    for i, line in enumerate(lines):
+        fig = _FIGURE_LINE.match(line)
+        if fig is None or where(fig.group(2)) is not None:
+            continue
+        alt = fig.group(1)
+        span = [i]
+        for step in (1, -1):
+            j = i + step
+            if 0 <= j < len(lines) and not lines[j].strip():
+                j += step                   # one blank line between them at most
+            if 0 <= j < len(lines) and j not in drop and _caption_line(
+                    lines[j], alt, after=step == 1, adjacent=abs(j - i) == 1):
+                span.append(j)
+        first, last = min(span), max(span)
+        drop.update(range(first, last + 1))
+        if (first == 0 or not lines[first - 1].strip()) and last + 1 < len(lines) and not lines[last + 1].strip():
+            drop.add(last + 1)              # the blank line the figure stood between
+    if drop:
+        md = "\n".join(line for i, line in enumerate(lines) if i not in drop)
+
+    # 2. Every other link points into the folder, or keeps only its words.
+    def new_link(m: "re.Match[str]") -> str:
+        bang, words, old, attrs = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+        new = where(old)
+        if new is None:
+            return "" if bang else words
+        if new == old:
+            return m.group(0)
+        return f"{bang}[{words}]({new}){attrs}"
+
+    return _MD_FULL_LINK.sub(new_link, md)
+
+
+def _text_of(e: Entry) -> str | None:
+    """The text of a copied entry when it is a text file small enough to read whole, else None."""
+    if e.source is None or _suffix(e.dest) not in TEXT_SUFFIXES or e.size > TEXT_LIMIT:
+        return None
+    try:
+        return e.source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def build_report_folder(run_dir: Path, dest: Path, *, question: str = "", key_results: str = "",
-                        limitations: str = "") -> list[str]:
+                        limitations: str = "", redact: Callable[[str], str] | None = None) -> list[str]:
     """Write the report folder of ``run_dir`` at ``dest`` (which must not exist or be empty) and
     return what is wrong with it; an empty list means it is valid. Files are hard-linked when the
     filesystem allows it, so a run's datasets are not copied, and copied otherwise. The run's own
     folders are not changed. ``key_results`` and ``limitations`` are the caller's (a model's); left
-    empty, they come from the summary the run wrote."""
+    empty, they come from the summary the run wrote. ``redact`` is applied to every text the folder
+    holds (the summary, the plan, the tables made from JSON and each text result, a written report
+    included): the application passes the one that takes its own host's paths out (issue 37), so
+    a download never shows where a dataset is kept on the server (RCHENLAB/AiScientist#152). A text
+    file it changes is written anew; any other file is linked as it is."""
     run_dir, dest = Path(run_dir), Path(dest)
     if dest.exists() and any(dest.iterdir()):
         raise FileExistsError(f"{dest} is not empty")
@@ -955,23 +1272,22 @@ def build_report_folder(run_dir: Path, dest: Path, *, question: str = "", key_re
     for e in folder.entries:
         target = dest / e.dest
         target.parent.mkdir(parents=True, exist_ok=True)
-        if e.text is None and e.origin.startswith("artifacts/report/") and e.dest.endswith(".md"):
-            try:
-                text = e.source.read_text(encoding="utf-8")         # type: ignore[union-attr]
-                moved = report_markdown_links(text, folder, e.dest)
-            except (OSError, UnicodeDecodeError):
-                moved = text = None
-            if moved is not None and moved != text:
-                target.write_text(moved, encoding="utf-8")
-                continue
         if e.text is not None:
             text = rewrite_links(e.text, folder) if e.dest == "plan.md" else e.text
-            target.write_text(text, encoding="utf-8")
-        else:
-            try:
-                os.link(e.source, target)                       # type: ignore[arg-type]
-            except OSError:
-                shutil.copy2(e.source, target)                  # type: ignore[arg-type]
+            target.write_text(redact(text) if redact else text, encoding="utf-8")
+            continue
+        written_report = e.origin.startswith("artifacts/report/") and e.dest.endswith(".md")
+        text = _text_of(e) if (written_report or redact) else None
+        if text is not None:
+            new = report_markdown_links(text, folder, e.dest) if written_report else text
+            new = redact(new) if redact else new
+            if new != text:
+                target.write_text(new, encoding="utf-8")
+                continue
+        try:
+            os.link(e.source, target)                       # type: ignore[arg-type]
+        except OSError:
+            shutil.copy2(e.source, target)                  # type: ignore[arg-type]
     return check_report_folder(dest, expect_plan=folder.plan_state != "none")
 
 
@@ -1021,16 +1337,20 @@ def check_report_folder(dest: Path, *, expect_plan: bool = True) -> list[str]:
     for d in sorted(p for p in dest.rglob("*") if p.is_dir()):
         if not any(d.iterdir()):
             problems.append(f"empty folder: {d.relative_to(dest).as_posix()}")
-    for name in ("summary.md", "plan.md"):
-        if name not in rels:
-            continue
+    # The summary, the plan and the written report: every link leads to a file of the folder, named
+    # from where the linking file is.
+    linking = [name for name in ("summary.md", "plan.md") if name in rels]
+    linking += sorted(r for r in rels if r.startswith("results/report/") and r.endswith(".md"))
+    root = os.path.realpath(dest)
+    for name in linking:
         md = (dest / name).read_text(encoding="utf-8")
         for m in _MD_LINK.finditer(md):
             target = m.group(2)
             if re.match(r"^[a-z][a-z0-9+.-]*:|^#", target):
                 continue
             path = re.sub(r"%([0-9A-Fa-f]{2})", lambda x: chr(int(x.group(1), 16)), target.split("#")[0])
-            if not (dest / path).exists():
+            found = os.path.realpath((dest / name).parent / path.strip("<>"))
+            if not (found.startswith(root + os.sep) and os.path.exists(found)):
                 problems.append(f"{name} links to {target}, which is not in the report")
         if name == "summary.md":
             problems += check_summary(md)

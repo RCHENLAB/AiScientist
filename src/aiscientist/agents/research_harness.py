@@ -31,7 +31,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .code_policy import refusal as code_refusal
 from .loop_utils import CheckpointWriter, safe_json_loads
@@ -69,6 +69,35 @@ _HARNESS_SYSTEM = (
     "silent cap that makes a result look clean is worse than an error, because nothing downstream "
     "can detect it."
 )
+
+
+def server_notes(tools: Iterable[Any], *, reader: bool = False) -> str:
+    """The notes of the servers whose tools are offered, each distinct note once (issue 155).
+
+    A note holds for every tool of its server (how its tools run, where their outputs go), so it is
+    stated once per request instead of in each tool's description; seven analysis servers share one
+    note, which is written once with their names. ``reader``: ``read_tool_source`` is offered, so
+    the block also says that it returns an MCP tool's full documentation. ``""`` when no offered
+    tool has a note."""
+    by_note: dict[str, list[str]] = {}
+    for tool in tools:
+        note = (getattr(tool, "server_note", "") or "").strip()
+        if not note:
+            continue
+        server = str((getattr(tool, "provider", None) or {}).get("server") or tool.name)
+        servers = by_note.setdefault(note, [])
+        if server not in servers:
+            servers.append(server)
+    if not by_note:
+        return ""
+    head = ("Server notes. A tool whose description starts with `MCP <server>:` runs on that MCP "
+            "server, and its server's note below holds for every call of it.")
+    if reader:
+        head += (" Its description is the short part of the server's documentation; "
+                 "`read_tool_source(tool=...)` returns the full page (every parameter, the outputs, "
+                 "the known limits).")
+    return "\n".join([head, *(f"- {', '.join(servers)}: {note}" for note, servers in by_note.items())])
+
 
 _NUDGE = (
     "You did not call a tool. Either call one of the available tools, or — if you are done — "
@@ -352,9 +381,12 @@ class ResearchHarness:
                         "describe_environment", "read_tool_source", "read_skill_reference", "search_skills"}
             allowed = set(pinned_args or {}) | metadata | {
                 tool.name for tool in self.catalog if canonical_tool_name(tool.name) in STATUS_TOOLS}
-        tool_schemas = [tool.schema() for tool in self.catalog if allowed is None or tool.name in allowed]
+        offered = [tool for tool in self.catalog if allowed is None or tool.name in allowed]
+        tool_schemas = [tool.schema() for tool in offered]
+        # The notes of the offered tools' servers, once each, instead of in every tool's description.
+        notes = server_notes(offered, reader=any(tool.name == "read_tool_source" for tool in offered))
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _HARNESS_SYSTEM},
+            {"role": "system", "content": _HARNESS_SYSTEM + ("\n\n" + notes if notes else "")},
             {"role": "user", "content": brief},
         ]
 

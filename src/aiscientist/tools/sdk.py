@@ -84,6 +84,12 @@ class HarnessTool:
     provider: dict[str, str] = field(default_factory=lambda: {
         "provider": "local", "server": "local", "version": "unknown"})
     skills: tuple[dict[str, str], ...] = ()
+    # The tool's full reviewed documentation when ``description`` is only its short part (an MCP
+    # tool whose server appends a documentation page): ``read_tool_source`` returns it on request.
+    documentation: str = ""
+    # What holds for every tool of the tool's server (where it runs, where its outputs go). Stated
+    # once per server in the system prompt and the planner's tool list, never in each description.
+    server_note: str = ""
 
     def identity(self) -> dict[str, str]:
         return tool_identity(self)

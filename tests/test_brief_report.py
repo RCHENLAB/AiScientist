@@ -11,7 +11,7 @@ import pytest
 
 from aiscientist.agents.scope import RunScope
 from aiscientist.gateway.app import (
-    _build_brief_report, _insert_verification_note, _tools_that_ran, _wants_brief_report)
+    _build_brief_report, _tools_that_ran, _wants_brief_report)
 
 _QC = {"status": "ok", "cells_before": 18681, "cells_after": 16750, "genes_after": 33696,
        "thresholds": {"min_counts": 500, "min_features": 300, "max_pct_mt": 10},
@@ -127,9 +127,6 @@ def test_the_short_report_is_the_tools_own_numbers_and_nothing_else(tmp_path):
     for heading in ("## Abstract", "## Discussion", "## Methods", "## References", "## Limitations"):
         assert heading not in md
     assert len(md.split()) < 700
-    # The verification summary still goes on the end.
-    noted = _insert_verification_note(md, {"numbers_checked": 9, "numbers_exact": 9})
-    assert noted.rstrip().endswith("could not be traced.") and "## Verification" in noted
 
 
 def test_a_short_report_of_a_longer_run_shows_its_cell_types(tmp_path):
@@ -263,7 +260,7 @@ def test_no_instruction_to_the_model_and_a_check_is_called_a_check(tmp_path):
 
 
 def test_every_number_in_the_short_report_traces_and_the_statement_reads_right(tmp_path):
-    from aiscientist.reporting.verification import build_verification, manuscript_note
+    from aiscientist.reporting.verification import build_verification
     art, md = _ddx41_report(tmp_path)
     result = _Result(_DDX41_STEPS)
     statement, summary = build_verification(art, md, result.agenda, result.rounds,
@@ -272,9 +269,7 @@ def test_every_number_in_the_short_report_traces_and_the_statement_reads_right(t
     assert summary["numbers_inconsistent"] == 0
     assert "Discussion" not in statement
     assert "Nothing in the report was checked against published literature (none)." in statement
-    note = manuscript_note(summary)
-    assert "Nothing in the report was checked against published literature." in note
-    assert "1 are" not in note and "1 are" not in statement
+    assert "1 are" not in statement
     assert "- The one planned step completed and was accepted by the reviewer." in statement
 
 
@@ -370,7 +365,7 @@ def test_the_chat_reply_for_several_libraries_and_for_scanpy_qc(tmp_path):
 def test_a_qc_reports_statement_lists_no_labels_or_literature(tmp_path):
     """A QC report had no labels and nothing to check against the literature: run 6275df1213ab's
     statement listed both as unchecked."""
-    from aiscientist.reporting.verification import build_verification, manuscript_note
+    from aiscientist.reporting.verification import build_verification
     art, md = _ddx41_report(tmp_path)
     result = _Result(_DDX41_STEPS)
     statement, summary = build_verification(art, md, result.agenda, result.rounds,
@@ -380,7 +375,6 @@ def test_a_qc_reports_statement_lists_no_labels_or_literature(tmp_path):
     assert "## 2. Quality-control accounting" in statement
     assert "## 3. Planned steps that did not finish as planned" in statement
     assert summary["literature_checked"] is None
-    assert "literature" not in manuscript_note(summary)
     # Without the option the statement is unchanged.
     statement, _ = build_verification(art, md, result.agenda, result.rounds,
                                       {"citations": [], "reason": "none"}, brief=True)

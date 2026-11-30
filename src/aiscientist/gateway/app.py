@@ -4063,6 +4063,35 @@ def _resolve_run_home(conn: Connection, run_id: str) -> "hpc_layout.RunHome":
     return home
 
 
+def _continued_runs(conn: Connection, prior: "dict | None") -> "tuple[tuple[str, str], ...]":
+    """``(run_id, its work folder on HPC3)`` of each run that a run continuing ``prior`` builds on,
+    newest first: ``prior`` itself, then the runs it built on. An atlas query one of them computed is
+    reached from the new run by its query_id (``atlas_expression.link_earlier_query``,
+    RCHENLAB/AiScientist#152). Where a run is comes from this session's record, else from the run's
+    ``hpc3_home.json`` when it names a folder of this user; no SSH. Empty when the deployment gives
+    every run one work folder (``AISCIENTIST_HPC_WORK``): an earlier query is in it already."""
+    if not prior or os.environ.get("AISCIENTIST_HPC_WORK"):
+        return ()
+    ids = [prior.get("run_id")] + [e.get("run_id") for e in reversed(prior.get("session") or [])
+                                   if isinstance(e, dict)]
+    out: list[tuple[str, str]] = []
+    for rid in (str(r or "") for r in ids):
+        if not _RUN_ID_RE.fullmatch(rid) or any(rid == seen for seen, _ in out):
+            continue
+        home = conn.run_homes.get(rid)
+        if home is None:
+            try:
+                record = json.loads((conn.workspace / safe_name(rid) / _RUN_HOME_FILE).read_text(encoding="utf-8"))
+                home = hpc_layout.RunHome.from_json(record) if isinstance(record, dict) else None
+            except (OSError, ValueError):
+                home = None
+            if (home is None or home.run_id != safe_name(rid)
+                    or not hpc_layout.owns_path(conn.settings.shared_root, home.root, user=_hpc_user(conn))):
+                continue
+        out.append((rid, f"{home.dir('analysis')}/work"))
+    return tuple(out)
+
+
 def _scratch_dir(conn: Connection, kind: str, *, run_id: str | None = None) -> str:
     """Where one HPC3 job line (``analysis``, ``runcode``, ``report``, ``worker`` ...) writes its
     per-job files: the sbatch script, the args/result JSON, the Slurm log and the tool's stderr
@@ -12090,6 +12119,20 @@ def _literature_search_logged(conn: Connection, run: RunState, queries: list[str
                               per_query=int(per_query or lit.PER_QUERY))
 
 
+def _save_literature_plan(art: Path, question: str, step: str, tool: str) -> None:
+    """Keep the one-step plan the user approved with the run, as every approved plan is kept
+    (``plan/`` and ``report/plan.yaml``): the run's download takes its question and its plan from it
+    (RCHENLAB/AiScientist#152). The plan is approved, so no card waits on it. Best-effort: a plan
+    that cannot be saved never stops the search."""
+    from ..agents.plan_doc import PlanDoc, PlanStep
+    from . import saved_plans
+    try:
+        doc = PlanDoc(question, (PlanStep(id="s1", text=step, tool=tool),))
+        saved_plans.save(art, doc.to_yaml(), source="draft", state="approved")
+    except (OSError, ValueError) as exc:
+        print(f"[literature] plan not kept with the run: {exc}")
+
+
 @run_monitor.timed_stage("result_packaging", source="literature_answer")
 def _save_literature_answer(art: Path, question: str, answer: str, collected: Any, cited: list) -> None:
     """Keep the answer with the run: ``report/summary.md`` (the question, the answer with its
@@ -12207,12 +12250,13 @@ async def _run_literature(conn: Connection, req: LabRequest, route: Any = None, 
                    " That curation runs on HPC3, which this session does not reach, so ask it from a "
                    "session that does."))
         while True:
-            decision = await asyncio.to_thread(
-                _literature_plan_review, conn, emit,
-                lit.plan_step(question, corpus=with_corpus, pubmed=pubmed,
-                              passages=passages, max_papers=max_papers))
+            step = lit.plan_step(question, corpus=with_corpus, pubmed=pubmed,
+                                 passages=passages, max_papers=max_papers)
+            decision = await asyncio.to_thread(_literature_plan_review, conn, emit, step)
             action = str(decision.get("action") or "cancel")
             if action == "approve":
+                await asyncio.to_thread(_save_literature_plan, art, question, step,
+                                        lit.TOOL if pubmed else lit.CORPUS_TOOL)
                 break
             if action == "cancel":
                 if run.chat_stop.is_set():
@@ -12352,6 +12396,7 @@ async def _run_literature(conn: Connection, req: LabRequest, route: Any = None, 
             return None
         conn.push({"type": "chat_token", "token": answer})
         await asyncio.to_thread(_save_literature_answer, art, question, answer, collected, cited)
+        await _fit_short_summary(art, question, complete_fn, emit)
         await asyncio.to_thread(_stamp_literature_result, conn, run_id, art)
         await asyncio.to_thread(_write_result_metadata, conn, run_id, art, req, {}, "done", [], [llm.model])
         items = _artifact_items(art, conn.owner, run_id)
@@ -13716,6 +13761,17 @@ _BIND_DROPPED_WHY = {
 }
 
 
+def _dag_planner_note(max_concurrency: int, agent_memory: bool) -> list[dict[str, Any]]:
+    """The note that a run is scheduled by the DAG planner. It explains the scheduler (the
+    dependency plan, the Coordinator, experts claiming tasks, parallel tasks), so it goes to the
+    activity log, never to the progress list (RCHENLAB/AiScientist#121)."""
+    extra = f" · up to {max_concurrency} tasks in parallel" if max_concurrency > 1 else ""
+    mem = " · experts carry evolving memory across runs" if agent_memory else ""
+    return [{"type": "chat_thinking",
+             "token": "🕸 DAG planner ON — tasks run by dependency readiness, a Coordinator, and "
+                      f"experts that claim tasks by expertise{extra}{mem}.\n"}]
+
+
 def _lab_event_to_chat(ev: dict[str, Any]) -> list[dict[str, Any]]:
     """Translate one lab ``on_event`` dict into chat-stream WebSocket payloads so the
     live run reads like Claude in the centre panel — instead of the bubble sitting at
@@ -14887,6 +14943,11 @@ async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dic
     meta = {"run_id": run_id, "owner": conn.owner, "question": (question or "")[:500],
             "source_dataset": source, "location": "hpc3" if on_hpc else "gateway",
             "kept_days": kept_days, "until_disconnect": until_disconnect}
+    # The libraries the run bound: the exporter compares them with the libraries the file holds, and
+    # names a file that holds only some of them after those (tools/_lib/result_dataset.export).
+    bound, names = _bound_library_names(decisions.get("cellranger_layout"))
+    if len(bound) > 1:
+        meta.update(bound_libraries=bound, library_names=names)
     # Includes the checkpoint probe and any nested Slurm queue/execution observations.
     with run_monitor.timed_stage("result_export", category="observation", backend=meta["location"]) as span:
         if on_hpc:
@@ -14954,7 +15015,7 @@ async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dic
                  "Runs → “Save to my data” keeps it for the next analysis.")
         return rd
     emit("success", "lab",
-         f"📦 Processed dataset ready: {name} — {rd.get('n_cells')} cells × {rd.get('n_genes')} "
+         f"📦 Processed dataset ready: {rd.get('name') or name} — {rd.get('n_cells')} cells × {rd.get('n_genes')} "
          f"genes, {int(rd.get('size_bytes') or 0) / 1e6:.0f} MB, {_dataset_holds(rd)}. "
          f"Kept {where} {_keep_for(kept_days, until_disconnect)}; Runs → "
          "“Save to my data” keeps it "
@@ -15390,13 +15451,12 @@ async def _write_report(conn: "Connection | None", art: Path, result: Any, quest
     # Original diagnostic data and optional generated excerpts remain downloadable.
     report_md = _default_qc_display(report_md, art, result, question=question)
     # How we know it is right: every number traced to the run's outputs, what each label rests
-    # on, the QC arithmetic, unfinished steps. Built by code on the FINAL text; the full
-    # statement is report/verification.md, the manuscript carries its summary.
+    # on, the QC arithmetic, unfinished steps. Built by code on the FINAL text. The statement is
+    # report/verification.md and the end of the technical report; the written report does not carry
+    # it (an internal check, not part of the answer: RCHENLAB/AiScientist#152).
     verification_md, verification = await asyncio.to_thread(
         _verification_statement, report_md, art, result, lit, brief, qc_report)
     if verification_md:
-        if not abandoned():
-            report_md = _insert_verification_note(report_md, verification)
         emit("info", "lab", _verification_chat_line(verification))
     if prior is not None:
         # After the number check on purpose: this section restates another run's work.
@@ -15530,6 +15590,26 @@ async def _write_report_narrative(art: Path, question: str, complete_fn: Callabl
         emit("info", "lab", "Report folder: the short summary is taken from the run's own summary"
                             + (f" ({why[0]})." if why else "."))
     return written is not None
+
+
+async def _fit_short_summary(art: Path, question: str, complete_fn: Callable[..., str],
+                             emit: Callable[..., Any]) -> bool:
+    """The short summary of a run that wrote no report (an answer in the chat, a QC reply, a
+    literature answer): its own summary when that fits whole, else the two parts written to fit
+    (:func:`_write_report_narrative`, one short model call), never the long one cut at the word limit
+    (RCHENLAB/AiScientist#152). Returns whether a model wrote them. Never raises: the run is done
+    whatever happens here."""
+    from ..reporting import report_folder
+    try:
+        fits = await asyncio.to_thread(report_folder.summary_fits, art.parent)
+        if fits:
+            # An earlier write-up of this run (a continued run) would describe an earlier answer.
+            (art / "report" / report_folder.NARRATIVE_NAME).unlink(missing_ok=True)
+            return False
+    except Exception as exc:  # noqa: BLE001 - the folder falls back to the run's own summary
+        emit("warning", "lab", f"Report folder: the short summary was not checked ({type(exc).__name__}).")
+        return False
+    return await _write_report_narrative(art, question, complete_fn, emit)
 
 
 # --- write_report for a finished run: the MCP tools write_report / report_status (#102) -------------
@@ -16096,6 +16176,9 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         if conn.executor is not None and not conn.mock:
             await asyncio.to_thread(_resolve_run_home, conn, run_id)
         code_executor = await _build_code_executor(conn, run, run_id, decisions, art, emit)
+        if prior is not None and callable(getattr(code_executor, "run_in_image", None)):
+            # The atlas queries of the runs this one continues stay reachable by their query_id.
+            code_executor.continued_runs = _continued_runs(conn, prior)
         # Opt-in: run the scanpy analysis line (QC/clustering/DE/enrichment) as CPU Slurm batch jobs
         # on HPC3, reading the dataset on dfs3b in place. The dataset is used in place if it already
         # lives on dfs3b (uploads_on_hpc), else staged up once. Checkpoints accumulate in the dfs3b
@@ -16378,10 +16461,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                     "re-plans from what the data actually showed, and stops early once the "
                     "answerable questions are answered.")
         if planner == "dag":
-            extra = f" · up to {max_concurrency} tasks in parallel" if max_concurrency > 1 else ""
-            mem = " · experts carry evolving memory across runs" if agent_memory else ""
-            say_key("🕸 DAG planner ON — tasks run by dependency readiness, a Coordinator, and experts "
-                    f"that claim tasks by expertise{extra}{mem}.")
+            for payload in _dag_planner_note(max_concurrency, agent_memory):
+                conn.push(payload)
 
         # Whether the plan was cancelled/timed-out during review (nothing was executed). Set from
         # on_event so the report tail can skip rendering a placeholder, dataless manuscript for it.
@@ -16934,6 +17015,10 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 qc_report=qc_report, abandoned=abandoned,
                 on_stage=lambda stage: _watch_stage(run, stage))
             vl_attempted = done["vl_attempted"]
+        if not report_wanted and not fixed_reports and not abandoned():
+            # _write_report wrote the short summary of a written report; here it is the answer's. A
+            # report in an MCP server's fixed format has no model-written text, its summary included.
+            await _fit_short_summary(art, req.question, complete_fn, emit)
         for text in report_texts:
             mark_step(on_event, text, "stopped" if abandoned() else "done")
 
@@ -18179,9 +18264,11 @@ def _brief_qc_lines(qc: "dict[str, Any] | None", art: Path) -> "list[str]":
     ending = _qc_ending_text(qc)
     if ending:
         lines += [f"**{_QC_HEADLINES[qc['status']]}.** {ending}", ""]
-    left_out = _qc_bound_not_qcd(art, r)
+    left_out, elsewhere = _qc_left_out(art, qc, r)
     if left_out:
         lines += [f"**Bound but not QC'd:** {', '.join(left_out)}.", ""]
+    if elsewhere:
+        lines += [f"**QC'd by another attempt of this step, not in this result:** {'; '.join(elsewhere)}.", ""]
     libs = [lib for lib in (r.get("libraries") or []) if isinstance(lib, dict)]
     if libs:
         # CellQC's own median is the filter step's, over every Cell Ranger cell; run_cellqc adds the
@@ -18586,7 +18673,7 @@ def _qc_chat_reply(art: Path, result: Any) -> str:
     tool, r = outcome["tool"], _qc_complete_result(art, outcome["result"])
     headline = _QC_HEADLINES[outcome["status"]]
     ending = _qc_ending_text(outcome)
-    left_out = _qc_bound_not_qcd(art, r)
+    left_out, elsewhere = _qc_left_out(art, outcome, r)
     th = r.get("thresholds") if isinstance(r.get("thresholds"), dict) else {}
 
     def n(v: Any) -> str:
@@ -18610,6 +18697,8 @@ def _qc_chat_reply(art: Path, result: Any) -> str:
                      f"({100 * after / before:.1f}%)**{genes}.")
     if left_out:
         lines.append(f"- **Bound but not QC'd:** {', '.join(left_out)}.")
+    if elsewhere:
+        lines.append(f"- **QC'd by another attempt of this step, not in this result:** {'; '.join(elsewhere)}.")
     if len(libs) == 1:
         lib = libs[0]
         filters = _qc_filter_text(lib, th)
@@ -18705,15 +18794,22 @@ def _round_field(rnd: Any, key: str) -> Any:
     return rnd.get(key) if isinstance(rnd, dict) else getattr(rnd, key, None)
 
 
-def _round_qc(rnd: Any) -> "tuple[str, dict] | None":
-    """The round's completed QC call, ``(tool, result)``, or None."""
+def _round_qc_calls(rnd: Any) -> "list[tuple[str, dict]]":
+    """The round's completed QC calls, ``(tool, result)`` each, in call order."""
     from ..agents.tool_names import canonical_tool_name
+    calls = []
     for st in ((_round_field(rnd, "scientist_result") or {}).get("steps") or []):
         r = st.get("result") if isinstance(st, dict) else None
         if (isinstance(r, dict) and canonical_tool_name(st.get("tool")) in _QC_TOOLS and r.get("status") == "ok"
                 and r.get("cells_before") is not None):
-            return canonical_tool_name(st["tool"]), r
-    return None
+            calls.append((canonical_tool_name(st["tool"]), r))
+    return calls
+
+
+def _round_qc(rnd: Any) -> "tuple[str, dict] | None":
+    """The round's completed QC call, ``(tool, result)``, or None."""
+    calls = _round_qc_calls(rnd)
+    return calls[0] if calls else None
 
 
 def _qc_step_outcome(result: Any) -> "dict[str, Any] | None":
@@ -18730,7 +18826,9 @@ def _qc_step_outcome(result: Any) -> "dict[str, Any] | None":
       at the decision point, or moved on after its last attempt); ``"unknown"`` (a round with no
       verdict, which says nothing either way);
     - ``attempts``: the step's rounds; ``attempt``: the shown round's place among them;
-    - ``critique``: the Critic's on the shown round; ``skipped``: the user chose "Skip this step".
+    - ``critique``: the Critic's on the shown round; ``skipped``: the user chose "Skip this step";
+    - ``others``: the results of the step's other completed QC calls, latest first
+      (:func:`_qc_left_out`).
 
     Reads both round shapes: LabRound dataclasses in production, dicts in tests and run_state.json
     replays. This section used to read only dicts — the defect _pipeline_section had — so a live
@@ -18758,10 +18856,13 @@ def _qc_step_outcome(result: Any) -> "dict[str, Any] | None":
     step = str(_round_field(rounds[i], "step") or "")
     same = [j for j, rnd in enumerate(rounds) if str(_round_field(rnd, "step") or "") == step]
     critique = _round_field(verdict, "critique") or ""
+    others = [other for j in reversed(same) for _tool, other in reversed(_round_qc_calls(rounds[j]))
+              if other is not r]
     return {"tool": tool, "result": r, "status": status, "step": step,
             "attempts": len(same), "attempt": same.index(i) + 1,
             "critique": " ".join(str(critique).split()),
-            "skipped": bool(step) and step in (getattr(result, "skipped_steps", None) or ())}
+            "skipped": bool(step) and step in (getattr(result, "skipped_steps", None) or ()),
+            "others": others}
 
 
 # The reply's bold opening, and the short report's, by how the QC step ended (_qc_step_outcome).
@@ -18816,6 +18917,21 @@ def _run_cellranger_layout(art: "Path | None") -> "dict | None":
     return layout if isinstance(layout, dict) else None
 
 
+def _bound_library_names(layout: Any) -> "tuple[list[str], dict[str, str]]":
+    """The run's bound Cell Ranger libraries by the run's names (its recorded delivery,
+    ``cellranger_layout``), and {the name a QC tool given only the folders' paths calls a library:
+    the run's name} where the two differ (``reporting.qc_summary.dataset_names``). ([], {}) for a
+    run with no recorded delivery."""
+    if not isinstance(layout, dict):
+        return [], {}
+    from ..tools.api import cellranger_directory_sample_names
+    libs = [lib for lib in layout.get("libraries") or [] if isinstance(lib, dict)]
+    bound = [str(lib["sample"]) for lib in libs if lib.get("sample")]
+    names = {folder: str(lib["sample"]) for folder, lib in zip(cellranger_directory_sample_names(layout), libs)
+             if lib.get("sample") and folder != str(lib["sample"])}
+    return bound, names
+
+
 def _qc_named_by_dataset(art: "Path | None", r: dict) -> dict:
     """``r`` with each library the QC tool named after its folder's directory named as the run names
     it (``reporting.qc_summary.named_by_dataset``, from the run's recorded Cell Ranger delivery).
@@ -18824,6 +18940,28 @@ def _qc_named_by_dataset(art: "Path | None", r: dict) -> dict:
     ``original``, and it listed ``Ddx41_sample2`` as bound but not QC'd."""
     from ..reporting.qc_summary import named_by_dataset
     return named_by_dataset(r, _run_cellranger_layout(art))
+
+
+def _qc_left_out(art: Path, outcome: "dict[str, Any]", r: dict) -> "tuple[list[str], list[str]]":
+    """The bound libraries the shown QC result ``r`` leaves out (:func:`_qc_bound_not_qcd`), as
+    ``(not QC'd, QC'd elsewhere)``: those no QC call of the step QC'd, and one line for each that
+    another completed call of the same step QC'd (the latest one), with its counts. Staging run
+    b0176a51aa7d QC'd the human library in the second of three attempts, each one species, and the
+    reply showed the third and called the human library "bound but not QC'd"."""
+    left_out = _qc_bound_not_qcd(art, r)
+    elsewhere: "dict[str, str]" = {}
+    for other in (outcome.get("others") or []) if left_out else []:
+        full = _qc_complete_result(art, other)
+        for lib in full.get("libraries") or []:
+            name = str(lib.get("sample") or "") if isinstance(lib, dict) else ""
+            if name not in left_out or name in elsewhere:
+                continue
+            before, after = lib.get("cells_cellranger"), lib.get("cells_after_doublets")
+            counts = (f" — {int(before):,} → {int(after):,} cells" if isinstance(before, (int, float))
+                      and isinstance(after, (int, float)) else "")
+            analysis = full.get("analysis_id")
+            elsewhere[name] = name + counts + (f" (CellQC analysis `{analysis}`)" if analysis else "")
+    return [name for name in left_out if name not in elsewhere], list(elsewhere.values())
 
 
 def _qc_bound_not_qcd(art: Path, r: dict) -> "list[str]":
@@ -19388,12 +19526,6 @@ def _insert_before_backmatter(md: str, section: str) -> str:
         if i != -1:
             return md[:i].rstrip() + "\n\n" + section.rstrip() + "\n" + md[i:]
     return md.rstrip() + "\n\n" + section.rstrip() + "\n"
-
-
-def _insert_verification_note(md: str, summary: dict) -> str:
-    """The short ``## Verification`` section, placed before References (or the file index)."""
-    from ..reporting.verification import manuscript_note
-    return _insert_before_backmatter(md, manuscript_note(summary))
 
 
 def _untested_code_md(provenance: dict) -> str:
@@ -20737,6 +20869,7 @@ def _write_report_bundle(base: Path) -> Path:
     so a fault here never keeps a researcher from their results."""
     import tempfile
     from ..reporting import report_folder
+    from .errors import server_path_redactor
 
     home = base.parent
     for stale in home.glob(f"{_REPORT_WORK_PREFIX}*"):
@@ -20749,12 +20882,14 @@ def _write_report_bundle(base: Path) -> Path:
     try:
         folder = work / home.name
         try:
-            problems = report_folder.build_report_folder(home, folder)
+            # The folder's texts lose this host's paths (a shared dataset's, a saved result's).
+            problems = report_folder.build_report_folder(home, folder, redact=server_path_redactor())
         except Exception as exc:  # noqa: BLE001 - the download falls back to everything, below
             problems = [f"{type(exc).__name__}: {exc}"]
         if problems:
             print(f"[report-folder] {home.name}: not valid, sending all artifacts instead: " + "; ".join(problems[:8]))
-            return _write_bundle(base)
+            # The fallback still loses this host's paths: it carries the same texts.
+            return _write_bundle(base, redact=server_path_redactor())
         for stale in home.glob(f"{_BUNDLE_PREFIX}*.zip"):
             try:
                 if time.time() - stale.stat().st_mtime > 3600:
@@ -20773,12 +20908,21 @@ def _write_report_bundle(base: Path) -> Path:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _write_bundle(base: Path) -> Path:
+# Texts the fallback download redacts: the report folder's text files plus the run's machine records.
+_BUNDLE_REDACT_SUFFIXES = {".json", ".jsonl", ".yaml", ".yml", ".log"}
+
+
+def _write_bundle(base: Path, redact: "Callable[[str], str] | None" = None) -> Path:
     """Zip ``base`` into a file beside it and return that file. It used to be built in memory, in
     the event loop: a run with a few GB of tables then stalled every user's requests and held the
     whole zip in RAM. Written beside the run (the same disk, not a small /tmp), outside ``base`` so
-    it never zips itself; a leftover of a download that was cut is removed on the next call."""
+    it never zips itself; a leftover of a download that was cut is removed on the next call.
+    With ``redact``, each text file up to the report folder's text limit is zipped through it (a
+    file that is not UTF-8 goes in as it is)."""
     import tempfile
+    from ..reporting.report_folder import TEXT_LIMIT, TEXT_SUFFIXES
+
+    suffixes = TEXT_SUFFIXES | _BUNDLE_REDACT_SUFFIXES
 
     home = base.parent
     for stale in home.glob(f"{_BUNDLE_PREFIX}*.zip"):
@@ -20791,8 +20935,16 @@ def _write_bundle(base: Path) -> Path:
     try:
         with os.fdopen(fd, "wb") as out, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(base.rglob("*")):
-                if path.is_file():
-                    zf.write(path, path.relative_to(base))
+                if not path.is_file():
+                    continue
+                arc = path.relative_to(base)
+                if redact is not None and path.suffix.lower() in suffixes and path.stat().st_size <= TEXT_LIMIT:
+                    try:
+                        zf.writestr(str(arc), redact(path.read_text(encoding="utf-8")))
+                        continue
+                    except UnicodeDecodeError:
+                        pass
+                zf.write(path, arc)
     except BaseException:
         _unlink_quietly(name)
         raise
@@ -20897,7 +21049,7 @@ def _stamp_cellqc_result(conn: "Connection", run_id: str, decisions: dict, on_hp
                          emit: Callable[..., Any]) -> "dict | None":
     """Complete run_cellqc's pointer with what only the gateway knows: the name the directory is
     saved under, where it is, and how long it stays there. None when the run did no CellQC."""
-    from ..tools.api import cellqc_result_name
+    from ..tools.api import cellqc_result_name, qc_libraries_left_out, qc_libraries_stem
     path = _result_pointer_path(conn.owner, run_id, "cellqc")
     rec = _read_pointer(path)
     if rec is None or not rec.get("files"):
@@ -20909,8 +21061,17 @@ def _stamp_cellqc_result(conn: "Connection", run_id: str, decisions: dict, on_hp
     kept_days = conn.settings.temp_ttl_days if on_hpc else conn.settings.checkpoint_ttl_days
     until_disconnect = bool(on_hpc and conn.settings.session_cleanup)
     # Named after the datasets as the user knows them: a folder kept on the server is
-    # ``…/<uuid>/original``, and its result was "original.cellqc.<time>.<run>".
-    rec.update(name=cellqc_result_name(str(decisions.get("input_name") or source), run_id),
+    # ``…/<uuid>/original``, and its result was "original.cellqc.<time>.<run>". A directory that
+    # holds only some of the bound libraries is named after those: it is the last CellQC call's, and
+    # staging run b0176a51aa7d's last call QC'd two of three.
+    named = str(decisions.get("input_name") or source)
+    bound, names = _bound_library_names(decisions.get("cellranger_layout"))
+    held = [str(lib) for lib in rec.get("libraries") or [] if isinstance(lib, str)]
+    missing = qc_libraries_left_out(held, bound, names) if len(bound) > 1 else []
+    if missing:
+        named = qc_libraries_stem(held, names)
+        rec["libraries_left_out"] = missing
+    rec.update(name=cellqc_result_name(named, run_id),
                run_id=run_id, owner=conn.owner,
                source_dataset=source, location="hpc3" if on_hpc else "gateway", kept_days=kept_days,
                until_disconnect=until_disconnect)
@@ -21836,12 +21997,31 @@ def _show_report_revision(conn: Connection, req: LabRequest, target: tuple[str, 
                "conversation_id": req.conversation_id})
 
 
+# A request for the report alone: "only the report", "just fix the summary", "the report only",
+# "只修改报告". "Only" has to bear on the report itself. "Use only the Atlas tools and write_report"
+# limits the tools of a new analysis that ends in a report, and is planned as one (RCHENLAB/AiScientist#152).
+_REPORT_NOUN = r"\b(?:(?:written|short|technical|final|pdf|whole|full)\s+)?(?:report|summary|write-?up)s?\b"
+_REPORT_VERB = (r"(?:revise|rewrite|re-?write|correct|fix|edit|update|redo|regenerate|re-?generate"
+                r"|re-?render|render|change|reword|shorten|polish)")
+_REPORT_DET = r"(?:the|this|that|my|its|your)"
+# "just" needs a verb that changes the report ("just fix the summary"): "just report the top 10" and
+# "give me just the summary" ask for an analysis. "only" takes a verb on either side or the report as a
+# noun phrase ("only rewrite the summary", "revise only report", "only the report"), never a bare
+# "only report <something>".
+_REPORT_ONLY = re.compile(
+    r"\bjust\s+" + _REPORT_VERB + r"\s+(?:" + _REPORT_DET + r"\s+)?" + _REPORT_NOUN
+    + r"|\bonly\s+(?:" + _REPORT_VERB + r"\s+(?:" + _REPORT_DET + r"\s+)?|" + _REPORT_DET + r"\s+)" + _REPORT_NOUN
+    + r"|\b" + _REPORT_VERB + r"\s+only\s+(?:" + _REPORT_DET + r"\s+)?" + _REPORT_NOUN
+    + r"|" + _REPORT_NOUN + r"\s+only\b"
+    + r"|(?:只|仅)(?:是|要|需|需要|想)?(?:修改|修订|改|重写|更新|重新生成|生成|写|渲染|润色)?(?:一下)?"
+      r"(?:这份|这个|该|那份|原来的|原)?(?:报告|总结)",
+    re.IGNORECASE)
+
+
 async def _maybe_report_revision(conn: Connection, req: LabRequest) -> bool:
     if not re.search(r"report|summary|write.?up|报告|总结", req.question, re.IGNORECASE):
         return False
-    explicit_only = bool(re.search(
-        r"only.{0,35}(?:report|summary)|(?:report|summary).{0,35}only|只.{0,15}(?:报告|总结)",
-        req.question, re.IGNORECASE))
+    explicit_only = bool(_REPORT_ONLY.search(req.question))
     try:
         target = _report_target(conn, req)
         if target is None:
@@ -21858,6 +22038,9 @@ async def _maybe_report_revision(conn: Connection, req: LabRequest) -> bool:
             return False
         _show_report_revision(conn, req, target)
     except (OSError, ValueError) as exc:
+        # The refusal is this message's answer: it opens its own turn in the chat, which shows it.
+        # A chat_error with no turn before it was dropped by the console, and the chat said nothing.
+        conn.push({"type": "chat_start"})
         conn.push({"type": "chat_error", "message": str(exc)})
     return True
 

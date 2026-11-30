@@ -425,10 +425,10 @@ def test_the_bundle_is_built_on_disk_and_removed_after_the_download(tmp_path, mo
     assert (art / "process" / "run_state.json").exists()            # the run keeps its own records
     # a folder that fails its check is not handed out: the download is everything, as before
     from aiscientist.reporting import report_folder
-    monkeypatch.setattr(report_folder, "build_report_folder", lambda run_dir, dest: ["JSON file in the report: x.json"])
+    monkeypatch.setattr(report_folder, "build_report_folder", lambda run_dir, dest, **_k: ["JSON file in the report: x.json"])
     with zipfile.ZipFile(io.BytesIO(_client().get("/api/bundle/tester/run0001").content)) as z:
         assert "tables/a.csv" in z.namelist() and "process/run_state.json" in z.namelist()
-    monkeypatch.setattr(report_folder, "build_report_folder", lambda run_dir, dest: 1 / 0)
+    monkeypatch.setattr(report_folder, "build_report_folder", lambda run_dir, dest, **_k: 1 / 0)
     with zipfile.ZipFile(io.BytesIO(_client().get("/api/bundle/tester/run0001").content)) as z:
         assert "tables/a.csv" in z.namelist()
     assert list(run.glob(".bundle-*")) == [] and list(run.glob(".report-*")) == []
@@ -466,6 +466,53 @@ def test_the_report_narrative_is_written_after_the_report_and_never_fails_it(tmp
     assert said[-1][0] == "warning" and "RuntimeError: model unreachable" in said[-1][1]
     assert not (art / "report" / "narrative.md").exists()
     assert _client().get("/api/bundle/tester/nope").status_code == 404
+
+
+def test_a_run_without_a_written_report_gets_a_summary_written_to_fit_only_when_its_own_is_too_long(tmp_path):
+    # RCHENLAB/AiScientist#152, item 5: the summary of such a run was its answer cut at 300 words.
+    import asyncio
+
+    art = tmp_path / "tester" / "run0003" / "artifacts"
+    (art / "report").mkdir(parents=True)
+    answer = "RHO is rod-specific (15.8 CP10k). " + "It is not seen in cones. " * 80
+    (art / "report" / "summary.md").write_text(answer, encoding="utf-8")
+    calls, said = [], []
+
+    def complete(messages, *, role=None):
+        calls.append(role)
+        return '{"key_results": "RHO is rod-specific (15.8 CP10k).", "limitations": "One atlas."}'
+
+    emit = lambda level, src, text: said.append((level, text))  # noqa: E731
+    assert asyncio.run(gw_app._fit_short_summary(art, "Where is RHO expressed?", complete, emit)) is True
+    assert calls == ["writer"]
+    assert "RHO is rod-specific (15.8 CP10k)." in (art / "report" / "narrative.md").read_text()
+    # an answer that fits is the summary as it is: no model call, and no earlier write-up of the run
+    (art / "report" / "summary.md").write_text("RHO is rod-specific (15.8 CP10k).\n", encoding="utf-8")
+    assert asyncio.run(gw_app._fit_short_summary(art, "q", complete, emit)) is False
+    assert calls == ["writer"] and not (art / "report" / "narrative.md").exists()
+
+
+def test_a_literature_run_keeps_its_approved_plan_and_question(tmp_path):
+    # RCHENLAB/AiScientist#152, item 5: run 2fe34964d0d8 downloaded without plan.md and plan.yaml,
+    # and its Question said "Not recorded with this run".
+    from aiscientist.agents import literature_answer as lit
+    from aiscientist.gateway import saved_plans
+    from aiscientist.reporting import report_folder
+
+    art = tmp_path / "tester" / "2fe34964d0d8" / "artifacts"
+    question = "Which genes cause Usher syndrome?"
+    gw_app._save_literature_plan(art, question, lit.plan_step(question), lit.TOOL)
+    assert saved_plans.build_prompt(art) is None                       # approved: no card waits on it
+    text, state, drafted, _ = report_folder.find_plan(art.parent)
+    assert (state, drafted) == ("approved", 1) and f"request: {question}" in text
+    (art / "report" / "summary.md").write_text(f"# Literature search\n\n**Question:** {question}\n\n"
+                                               "USH2A is the most common cause [1].\n", encoding="utf-8")
+    dest = tmp_path / "folder"
+    assert report_folder.build_report_folder(art.parent, dest) == []
+    md = (dest / "summary.md").read_text()
+    assert f"## Question\n\n{question}" in md and "**Question:**" not in md
+    assert "Plan steps used: `literature_search`." in md
+    assert (dest / "plan.md").is_file() and (dest / "plan.yaml").is_file()
 
 
 def test_files_unknown_run_is_empty_and_bad_path_404(tmp_path, monkeypatch):

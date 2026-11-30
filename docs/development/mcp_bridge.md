@@ -18,7 +18,7 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | Server | Package version | Replaced scientific tools |
 | --- | --- | ---: |
 | `scrna-analysis` | `0.0.6` | 11 |
-| `cellqc` | `0.0.5` | 1 |
+| `cellqc` | `0.0.6` | 1 |
 | `literature` | `0.0.4` | 4 |
 | `variant-annotation` | `0.0.3` | 1 |
 | `phenotype-diagnosis` | `0.0.4` | 3 |
@@ -26,7 +26,7 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | `data-utilities` | `0.0.2` | 2 |
 
 The seven releases are published in `lijinbio/aiscientist-mcp` and paired with
-`lijinbio/aiscientist-skills` `v0.2.11`. The registry records the exact OCI digest,
+`lijinbio/aiscientist-skills` `v0.2.12`. The registry records the exact OCI digest,
 schema checksum and resource policy for every server; version tags alone are
 never executed. A new pin
 requires reviewing the published assets and updating the server registry and the
@@ -74,9 +74,22 @@ step `write_report` is reserved; a server with that wire name must use an alias
 or prefix. MCP tool-to-skill bindings also supply the installed skill's
 `exploration` and `writes-report` declarations to the planner.
 
-The planner gets the catalog description and a copy of the original input schema.
-The generic bridge preserves its semantics, including `dependentSchemas`, branches
-and permissive additional properties. Atlas retains its existing domain restriction
+The model gets the short part of each catalog description: scrna-analysis and literature
+append the tool's documentation page after a `# <tool name>` heading, and that page is not
+sent on every turn. The full reviewed description stays on the tool, and `read_tool_source`
+returns it for an MCP tool, unchanged from the snapshot. A few rules that a correct call needs
+but only the page states are copied word for word into the short part
+(`agents/mcp_descriptions.py`, `CARRIED`). The domain adapter's note, which holds for every
+tool of its server, is stated once in the Scientist's system prompt and once in the
+planner's tool list, never in each tool's description. Each distinct note appears once,
+with the servers it covers. `scripts/tool_definition_sizes.py` prints what one turn and
+the planner list spend on tool definitions, counting the skills `run_in_environment` lists
+as the pinned skills release has them (each without its image digest);
+`tests/test_tool_definition_budget.py` holds them under 95,000 and 45,000 characters with
+model-written code off (the default), and one turn under 95,000 with it on.
+
+The planner gets a copy of the original input schema. The generic bridge preserves its
+semantics, including `dependentSchemas`, branches and permissive additional properties. Atlas retains its existing domain restriction
 on unknown arguments; analysis adapters also reject unknown arguments. Calls are validated against the complete schema before
 scheduling, including required arguments and types.
 
@@ -153,7 +166,7 @@ job's duration; the model can set neither.
 ## retigene-rag
 
 The `retigene` adapter (`agents/retigene.py`) serves the RetiGene gene table lookups and the
-RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.2; the server registers once the installed skills
+RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.6; the server registers once the installed skills
 release holds its skill with the same image digest.
 
 - **Index.** `AISCIENTIST_RETIGENE_INDEX` names the index's HPC3 folder
@@ -171,7 +184,11 @@ release holds its skill with the same image digest.
 - **Gene table.** `get_gene` and `find_genes` read a RetiGene release,
   `gene_table/Full_gene_table_v<version>.tsv` in the index folder (the highest version when
   there are several). Every answer names the release. Without the file the two tools say so
-  and the others work.
+  and the others work. `get_gene` also takes an HGNC previous symbol or alias, and checks the
+  inheritance and phenotypes the model is about to state (`check.differs`). A search with `gene`
+  returns the table's record of that gene (`gene_facts`) beside the text, and each `get_genes`
+  row its RetiGene status (`retigene`, `table_note`). The HGNC names come from the index's
+  `hgnc_complete_set.txt`; nothing is downloaded.
 - **Model.** `submit_curation` reads with the session's own model. The job writes each
   prompt to a folder under the run's work directory (`RETIGENE_PROVIDER=relay`). For the
   job's duration, the gateway answers each prompt with the session's lab-role completion,
@@ -457,6 +474,11 @@ The Atlas snapshot is that export from the 0.0.4 image named above (`mcp` 2.3.0)
 Slurm job on HPC3. It has the nine tools of 0.0.3 with two differences: the description of
 `submit_query`, and `get_summary` takes `level` as one of `majorclass`, `celltype` and
 `region_class`.
+
+The retigene-rag 0.0.6 and cellqc 0.0.6 snapshots are the same export from their released images,
+also run in a Slurm job on HPC3. retigene-rag has the twelve tools of 0.0.2: `get_gene` adds
+`inheritance` and `phenotypes`, `search_sentences` adds `aliases`, `search_passages` adds `gene`, and
+five descriptions changed. The cellqc listing is byte-identical to that of 0.0.5.
 
 ### Explicit ordered workflows
 

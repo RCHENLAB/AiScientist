@@ -1,13 +1,43 @@
 [
   {
     "name": "get_gene",
-    "description": "Everything the RetiGene gene table curates about one gene: status (established, candidate with the\nreason, or discarded), class, inheritance, each phenotype category with its own inheritance, functional\ncategories, named diseases (OMIM with inheritance and MIM number, Orphanet), variant spectrum, bulk and\nsingle-cell expression, year of first publication, and its key papers with whether the corpus holds\ntheir full text. A symbol can have two records. found=false means RetiGene does not list the gene (with\nthe similar symbols it does list); that is an answer, not an error.",
+    "description": "Everything the RetiGene gene table curates about one gene: status (established, candidate with the\nreason, or discarded), class, inheritance, each phenotype category with its own inheritance, functional\ncategories, named diseases (OMIM with inheritance and MIM number, Orphanet), variant spectrum, bulk and\nsingle-cell expression, year of first publication, and its key papers with whether the corpus holds\ntheir full text. A symbol can have two records. found=false means RetiGene does not list the gene (with\nthe similar symbols it does list); that is an answer, not an error. gene: RetiGene's symbol, or an HGNC\nprevious symbol or alias of it (matched_by says which). inheritance, phenotypes: what you are about to\nstate about the gene (AR, AD, XL, MT; RetiGene's phenotype categories); `check` then says for each\nwhether the established record holds it, and `check.differs` lists the ones it does not.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "gene": {
           "title": "Gene",
           "type": "string"
+        },
+        "inheritance": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inheritance"
+        },
+        "phenotypes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Phenotypes"
         }
       },
       "required": [
@@ -118,7 +148,7 @@
   },
   {
     "name": "search_sentences",
-    "description": "Keyword search over every sentence of the corpus. Returns ALL sentences that hold any of the terms, one\nper line as 'PMID <pmid> p<page> c<chunk>: <sentence>', in pages of `limit` (at most 200; page with\noffset until next_offset is null), with the total count. Case, spaces, hyphens and PDF ligatures are\nignored and a term matches inside words, so 'haploinsufficien' finds haploinsufficient and\nhaplo-insufficiency, and 'loss of function' finds loss-of-function. Terms need at least 4 letters.\ngene: only sentences that name that symbol as a word.",
+    "description": "Keyword search over every sentence of the corpus. Returns ALL sentences that hold any of the terms, one\nper line as 'PMID <pmid> p<page> c<chunk>: <sentence>', in pages of `limit` (at most 200; page with\noffset until next_offset is null), with the total count. Case, spaces, hyphens and PDF ligatures are\nignored and a term matches inside words, so 'haploinsufficien' finds haploinsufficient and\nhaplo-insufficiency, and 'loss of function' finds loss-of-function. Terms need at least 4 letters.\ngene: only sentences that name that symbol as a word; aliases=true also counts the gene's HGNC previous\nsymbols and aliases (gene_names lists them). With gene, `gene_facts` is RetiGene's record of it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -143,6 +173,11 @@
           "default": 0,
           "title": "Offset",
           "type": "integer"
+        },
+        "aliases": {
+          "default": false,
+          "title": "Aliases",
+          "type": "boolean"
         }
       },
       "required": [
@@ -153,7 +188,7 @@
   },
   {
     "name": "search_passages",
-    "description": "Search by meaning (chunk co-embedding, PubMedBERT): the passages (about 300 words each) nearest the query,\nas written, with PMID, page, title and cosine. With `terms`, only passages holding one of them are ranked\n(keywords and embedding together). It ranks passages by their main topic, so it suits a question about one\ngene, disease or method, and misses claims made in passing: for every gene with a property, use\nsearch_sentences and submit_curation. At most 10.",
+    "description": "Search by meaning (chunk co-embedding, PubMedBERT): the passages (about 300 words each) nearest the query,\nas written, with PMID, page, title and cosine. With `terms`, only passages holding one of them are ranked\n(keywords and embedding together). It ranks passages by their main topic, so it suits a question about one\ngene, disease or method, and misses claims made in passing: for every gene with a property, use\nsearch_sentences and submit_curation. At most 10. gene: for a question about one gene; its passages are\nranked first (those of its RetiGene key papers, and those that name it by symbol or HGNC alias) and the rest\nof the corpus fills what is left. Each passage's `scope` says which it is, and `gene_facts` is RetiGene's\nrecord of the gene.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -180,6 +215,11 @@
           "default": 5,
           "title": "Top K",
           "type": "integer"
+        },
+        "gene": {
+          "default": "",
+          "title": "Gene",
+          "type": "string"
         }
       },
       "required": [
@@ -212,7 +252,7 @@
   },
   {
     "name": "submit_curation",
-    "description": "The corpus-wide curation of haploinsufficient genes. Reads EVERY sentence of the corpus that states a\ndosage mechanism in words (haploinsufficiency, one functional copy, reduced dosage, ...) or holds one of\n`terms` (the words you searched with search_sentences), groups them by the gene named in or next to each\nsentence, and grades each gene from its own sentences by the curator's rules: A, the authors state\nwithout a hedge that loss of one copy causes a retinal or ocular disease, or a syndrome with one; B,\nhedged, contested by another paper, or one of several mechanisms; N, not supported. A cheap model reads\neach gene's sentences twice, a review model grades the genes with a claim, and the code checks every\nquote verbatim. About 300 genes, 4-5 minutes and $0.30 with Claude Haiku. estimate_only=true: the\ngenes, calls, tokens and cost, with no model call. Refuses when the estimate's upper end exceeds\nmax_cost_usd (0 = no limit). A curation with the same terms, rules, models and corpus is reused (rerun=true\nruns it again; model replies are still reused from the cache). Returns the curation_id and its state;\nwith the inline executor it returns when the curation is COMPLETED, else poll curation_status.",
+    "description": "The corpus-wide curation of haploinsufficient genes. Reads EVERY sentence of the corpus that states a\ndosage mechanism in words (haploinsufficiency, one functional copy, reduced dosage, ...) or holds one of\n`terms` (the words you searched with search_sentences), groups them by the gene named in each sentence\n(or next to it, when it names none), and grades each gene from its own sentences by the curator's rules: A, the authors state\nwithout a hedge that loss of one copy causes a retinal or ocular disease, or a syndrome with one; B,\nhedged, contested by another paper, or one of several mechanisms; N, not supported. A cheap model reads\neach gene's sentences twice, a review model grades the genes with a claim, and the code checks every\nquote verbatim. About 300 genes, 4-5 minutes and $0.30 with Claude Haiku. estimate_only=true: the\ngenes, calls, tokens and cost, with no model call. Refuses when the estimate's upper end exceeds\nmax_cost_usd (0 = no limit). A curation with the same terms, rules, models and corpus is reused (rerun=true\nruns it again; model replies are still reused from the cache). Returns the curation_id and its state;\nwith the inline executor it returns when the curation is COMPLETED, else poll curation_status.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -276,7 +316,7 @@
   },
   {
     "name": "get_genes",
-    "description": "The gene table of a curation, A first, then B, then N and unresolved: gene, grade, phenotype kind and\nphenotype, confidence, the quoted sentence with its PMID, page and sentence id, papers and sentences read,\nand what the rules changed (code_adjusted). full=true adds the reason, the counts of claims and the paper's\ncitation. `grades`: comma-separated grades to return (default A,B).",
+    "description": "The gene table of a curation, A first, then B, then N and unresolved: gene, grade, phenotype kind and\nphenotype, confidence, the quoted sentence with its PMID, page and sentence id, papers and sentences read,\nand what the rules changed (code_adjusted). full=true adds the reason, the counts of claims and the paper's\ncitation. `grades`: comma-separated grades to return (default A,B). With a gene table, each row has\n`retigene` (the gene's status and inheritance there, or 'not listed'), and an A or B row has `table_note`\nwhen that record does not fit a haploinsufficiency claim: AR only, or discarded. The grade is unchanged.",
     "inputSchema": {
       "type": "object",
       "properties": {

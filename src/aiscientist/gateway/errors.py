@@ -7,7 +7,7 @@ import sys
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # ``src/`` of this checkout: traceback frames under it read as ``aiscientist/gateway/app.py``.
 _SRC_DIR = Path(__file__).resolve().parents[2]
@@ -23,8 +23,8 @@ def _server_roots() -> list[str]:
     """Directories of THIS host whose paths a user must not see: the code checkout, the Python
     install and its import paths, the working directory, the service account's home, the folder
     of the settings file the app reads (``.env``: in a release, a link into the deployment's
-    ``config/``), and the state, results and data roots. Longest first, so the most specific root
-    wins."""
+    ``config/``), and the state, results and data roots, the shared datasets and the local copy of
+    the corpus. Longest first, so the most specific root wins."""
     found: list[Path] = [_SRC_DIR.parent, Path(sys.prefix), Path(sys.exec_prefix), Path.home()]
     found += [Path(p) for p in sys.path if p]
     app_dirs = [_SRC_DIR.parent]
@@ -41,7 +41,7 @@ def _server_roots() -> list[str]:
         except (OSError, RuntimeError):
             pass
     for var in ("AISCIENTIST_STATE_DIR", "AISCIENTIST_RESULTS_DIR", "AISCIENTIST_DATA_ROOT",
-                "DATA_ROOT"):
+                "DATA_ROOT", "AISCIENTIST_SHARED_DATASETS_ROOT", "AISCIENTIST_LOCAL_CORPUS_ROOT"):
         value = os.environ.get(var, "").strip()
         if value:
             found.append(Path(value).expanduser())
@@ -167,6 +167,13 @@ def _redact_paths(text: str, roots: list[str]) -> str:
                       lambda m, root=root: "…/" + m.group(0).rstrip("/").rsplit("/", 1)[-1]
                       if len(m.group(0).rstrip("/")) > len(root) else "…", text)
     return text
+
+
+def server_path_redactor() -> Callable[[str], str]:
+    """:func:`redact_server_paths` with this host's roots read once, for many texts in a row (the
+    files of a run's download)."""
+    roots = _server_roots()
+    return lambda text: _redact_paths(text, roots)
 
 
 def redact_server_paths_in(value: Any) -> Any:

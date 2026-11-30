@@ -384,7 +384,7 @@ def test_the_curation_runs_inside_the_sessions_relay(registry, tmp_path, monkeyp
     runner = Runner(FakeRelay(b))
     tools = {t.name: t for t in bridge.build_mcp_tools(runner, make_run_in_environment_tool(runner))}
     assert {"search_sentences", "submit_curation", "evaluate", "retigene_write_report"} == set(tools)
-    assert "session's own model" in tools["submit_curation"].description
+    assert "session's own model" in tools["submit_curation"].server_note
     ctx = HarnessContext(workspace=tmp_path / "run")
     out = tools["submit_curation"].executor({"question": "What are haploinsufficient genes?"}, ctx)
     assert out["status"] == "ok" and out["result"]["genes_A"] == ["PAX6"]
