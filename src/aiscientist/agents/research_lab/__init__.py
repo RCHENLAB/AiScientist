@@ -124,6 +124,7 @@ from .prompts import (  # noqa: F401
     _DEEP_LIT_QUESTION_SYSTEM,
     _EXPLORE_SYSTEM,
     _LIT_QUERY_SYSTEM,
+    _LOOKUP_DONE_NOTE,
     _MEETING_CRITIC_SYSTEM,
     _MEETING_EXPERT_SYSTEM,
     _MEETING_SYNTH_SYSTEM,
@@ -4542,6 +4543,7 @@ class ResearchLab:
                                     + (f"{listing}\n\n" if listing else
                                        "No list of datasets is available: name no dataset.\n\n"
                                        if lookup else "")
+                                    + (f"{_LOOKUP_DONE_NOTE}\n\n" if lookup and listing else "")
                                     + (f"{earlier}\n\n" if earlier else "")
                                     + f"Requested change:\n{request}")
             except Exception as exc:  # noqa: BLE001 - a failed revision call is not a failed revision

@@ -924,6 +924,22 @@ _PLAN_REVISE_SYSTEM = (
     'one - reply {"ops": []} and the plan will be drafted again.'
 )
 
+# Given to the reviser after the dataset list when the reply asked for datasets to be looked up
+# ("look for the datasets again and write them into the plan", RCHENLAB/AiScientist#154 item 2). Without
+# it the reviser on staging (v0.4.26rc6) answered that it cannot look datasets up, and that it could not
+# tell which of 28 to write in, so the plan came back unchanged.
+_LOOKUP_DONE_NOTE = (
+    "The researcher asked for the datasets to be looked up, and they were: the list above is what "
+    "was found, their own data and the lab's shared datasets. Do not answer that you cannot look "
+    "datasets up. Write into each step that reads data the listed dataset that fits it best: data "
+    "of the kind the step analyses (for example single-cell counts for quality control and "
+    "clustering), the dataset the plan or the question already names when it is listed, the "
+    "researcher's own data before a shared dataset when both fit equally, and the same dataset for "
+    "steps that analyse the same data. Choose one even when several fit: the researcher sees the "
+    "whole list and can change a step's dataset on the plan card. Reply \"cannot\" only when no "
+    "listed dataset fits what the plan does, and say why."
+)
+
 _PLAN_PATCH_SYSTEM = (
     "You are revising ONE step of an analysis plan. You are given the numbered plan and the user's "
     "requested change. Identify the SINGLE step the user is talking about and rewrite ONLY that "

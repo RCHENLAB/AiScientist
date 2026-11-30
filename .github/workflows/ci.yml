@@ -1,14 +1,57 @@
 name: CI
 
+# Once a day, not on every push or pull request: Actions minutes are limited. The checks run at the
+# end of the Pacific day (07:00 UTC = 23:00 PST, 00:00 PDT) on the default branch, and only when it
+# received a commit in the last 25 hours. Before each commit, run the same checks locally:
+#
+#   python -m compileall -q src tests && ruff check src tests
+#   python scripts/pr_review_gate.py --base <base> --head HEAD
+#   python -m pytest
+#
+# "Run workflow" (workflow_dispatch) runs them at once, whatever the date of the last commit.
+
 on:
-  push:
-    branches: ["main", "master"]
-  pull_request:
+  schedule:
+    - cron: "0 7 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    name: Commits in the last day
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      base: ${{ steps.check.outputs.base }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Any commit since yesterday's run?
+        id: check
+        run: |
+          recent=$(git log -1 --since="25 hours ago" --format=%H)
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ -z "$recent" ]; then
+            echo "No commit in the last 25 hours: nothing to check."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+          # The policy gate reads the day's commits: the last commit older than 25 hours is the
+          # base (the root commit when there is none).
+          base=$(git rev-list -1 --before="25 hours ago" HEAD)
+          [ -n "$base" ] || base=$(git rev-list --max-parents=0 HEAD | tail -1)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
   static-analysis:
     name: Static analysis (compile + ruff)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -33,8 +76,34 @@ jobs:
         continue-on-error: true
         run: ruff check src tests
 
+  review-gate:
+    name: Policy and collaboration checks
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run AiScientist review gate on the day's commits
+        env:
+          PR_BASE_SHA: ${{ needs.changes.outputs.base }}
+          PR_HEAD_SHA: ${{ github.sha }}
+        run: python scripts/pr_review_gate.py
+
   test:
     name: Offline tests and smoke harnesses
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository

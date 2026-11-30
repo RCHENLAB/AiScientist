@@ -279,7 +279,24 @@ def test_a_look_up_writes_real_datasets_into_the_plan_and_never_the_reply(reply,
     revise_prompt = next(u for s, u in prompts if s.startswith("You are changing an analysis plan"))
     assert "HECA [heca]" in revise_prompt and "HRCA_snRNA_allcells.h5ad" in revise_prompt, \
         "the reviser is given the catalogue"
+    # ... and told that the look-up is done and how to choose from it: on staging (v0.4.26rc6) a
+    # reviser without this answered that it cannot look datasets up, and could not tell which of 28.
+    assert "the list above is what was found" in revise_prompt
+    assert "Choose one even when several fit" in revise_prompt
     assert "patch" not in counts and counts["plan"] == 1
+
+
+def test_a_change_that_asked_for_no_look_up_is_not_told_one_was_done():
+    counts: dict = {}
+    prompts: list = []
+    said = "Use HECA's HRCA snRNA file in step 2"
+    ops = {"ops": [{"op": "change", "step": "s2", "dataset": HRCA}]}
+    events, _ = _run(_lab(_complete(counts, prompts, reading=[{"kind": "change", "text": said}], revise=ops)),
+                     said)
+    revise_prompt = next(u for s, u in prompts if s.startswith("You are changing an analysis plan"))
+    assert "HECA [heca]" in revise_prompt, "the catalogue is there to name a real dataset"
+    assert "the list above is what was found" not in revise_prompt
+    assert not _of(events, "plan_lookup")
 
 
 @pytest.mark.parametrize("reply", [LOOKUP_EN, LOOKUP_ZH])

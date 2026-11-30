@@ -67,7 +67,7 @@ snapshot before then.
 |---|---|---|---|
 | `tool_docs.py` | Regenerate the generated sections of every `tools/<name>/TOOL.md` and the tool index. Run after changing a tool's schema or description. | laptop | `src/aiscientist/tools/**/TOOL.md` |
 | `publish_public_mirror.py` | Build the snapshot for the public mirror (git archive minus `.publicexclude`), refuse it if it contains a credential, sync it into a local clone. Never commits or pushes. | laptop | the mirror clone's working tree |
-| `pr_review_gate.py` | CI gate (`.github/workflows/pr-review.yml`): scan a pull request's changed files for API keys and check the required files. | CI | read-only |
+| `pr_review_gate.py` | CI gate (`.github/workflows/ci.yml`, daily; run it locally before a commit with `--base <base> --head HEAD`): scan the changed files for API keys and check the required files. | CI | read-only |
 | `check_croissant.py` | Validate `croissant.json` files as AiScientist does: its own rules, then mlcroissant when installed (`pip install -e ".[metadata]"`). See `docs/development/metadata.md`. Exits 1 when one fails. | laptop or gateway | read-only |
 | `refactor/split_tools.py` | Reorganise `src/aiscientist/tools` into one folder per tool, derived from the current files. | laptop | the working tree |
 | `refactor/extract_repos.py` | Rehearse splitting the repository into AiScientist, AiScientist-tools and AiScientist-skills with history, in fresh clones under `--out`. See `docs/architecture/REPO_SPLIT.md`. | laptop | new clones only |
