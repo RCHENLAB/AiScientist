@@ -308,7 +308,10 @@ def test_a_registered_tool_named_by_its_scientific_name_is_covered(library):
     assert code_gate.needs_code("**Velocity** — Fit velocity with `run_velocity` on `majorclass`.")
     lab, briefed, seen, events, on_event = _lab([QC_BY_NAME, VELOCITY], match=VELOCITY_MATCH)
     result = lab.run("Run QC on this dataset, then infer RNA velocity trajectories", on_event)
-    assert set(briefed) == {QC_BY_NAME}, "the covered step runs, the held one does not"
+    # The plan-time check names the tool as the catalog does (2026-11-30: the plan card read "No
+    # skill assigned" for such a step), so the Scientist is briefed with the registered name.
+    assert set(briefed) == {QC_BY_NAME.replace("`run_scanpy_qc`", "`mcp_run_scanpy_qc`")}, \
+        "the covered step runs, the held one does not"
     assert [r["step"] for r in result.unavailable_steps] == [VELOCITY]
 
 

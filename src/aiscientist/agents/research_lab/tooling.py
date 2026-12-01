@@ -492,6 +492,20 @@ def _tool_schemas(catalog: "list[Any]") -> "dict[str, dict[str, Any]]":
     return out
 
 
+# The lab's own literature step keeps its bare name: a step naming `deep_literature` is routed to the
+# lab's literature path, not to the registered `mcp_deep_literature` call (see _registered_tool).
+_LAB_LITERATURE_NAMES = frozenset({"deep_literature", "literature_search", "search_corpus"})
+
+
+def _registered_name(raw: str, schemas: "dict[str, Any]") -> "str | None":
+    """The one catalog tool whose server calls it ``raw`` (``mcp_run_clustering`` for
+    ``run_clustering``), or ``None``: no such tool, two of them, or the lab's own literature step."""
+    if raw in _LAB_LITERATURE_NAMES:
+        return None
+    owners = [name for name in schemas if name != raw and canonical_tool_name(name) == raw]
+    return owners[0] if len(owners) == 1 else None
+
+
 def check_plan_tooling(agenda: "list[str]", catalog: "list[Any]") -> "tuple[list[str], list[dict[str, Any]]]":
     """``(agenda with unambiguous tool-name typos corrected, list of remaining findings)``.
 
@@ -516,6 +530,14 @@ def check_plan_tooling(agenda: "list[str]", catalog: "list[Any]") -> "tuple[list
         for raw in set(_BACKTICK_NAME_RE.findall(text)) | {m.group(1) for m in _ANY_TOOL_CALL_RE.finditer(text)}:
             if raw in schemas or raw == REPORT_TOOL or get_skill(raw) is not None:
                 continue                      # a tool, the report step, or a skill applied with run_code
+            registered = _registered_name(raw, schemas)
+            if registered:
+                # The server's own name for a registered tool, as a team meeting's plan writes it
+                # (`run_clustering` for `mcp_run_clustering`): the same tool, so it is named the way
+                # the catalog names it. Left as written, no catalog tool matched the step, and the
+                # plan card said "No skill assigned" with no estimate (staging, 2026-11-30).
+                text = re.sub(NAME_LEFT + re.escape(raw) + NAME_RIGHT, registered, text)
+                continue
             if not raw.startswith("run_"):
                 continue                      # retain the legacy typo policy, using complete names
             target = _TOOL_NAME_FIXES.get(raw.lower())
@@ -588,6 +610,69 @@ def retick_tools(steps: "list[str]", names: "Iterable[str]") -> "list[str]":
         return list(steps)
     bare = re.compile(r"(?<![`\w-])(" + "|".join(re.escape(n) for n in wanted) + r")(?![`\w-])")
     return [bare.sub(r"`\1`", step) for step in steps]
+
+
+def standard_output_step(tool: str, title: str, does: str, after: str) -> str:
+    """The plan step for one standard output: its title, the tool, and the first sentence of what
+    the tool's own contract says it does."""
+    first = re.split(r"(?<=\.)\s+", " ".join((does or "").split()), maxsplit=1)[0].rstrip(".")
+    return f"**{title}** — Run `{tool}` on the result of `{after}`" + (f": {first}." if first else ".")
+
+
+def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
+                              available: "Iterable[str]",
+                              allows: "Callable[[str], bool]" = lambda _tool: True,
+                              ) -> "tuple[list[str], list[str]]":
+    """``(agenda with a step for each missing standard output, the tools those steps run)``.
+
+    ``groups`` are the servers' standard outputs (``mcp_bridge.standard_outputs``). A plan that
+    runs a group's ``after`` tool gets one step for each output no step runs yet, when the
+    Scientist can call it and the user's limit allows it (``allows``), placed after the last step
+    that runs one of the server's tools, so before the report steps. A plan that does not run
+    ``after`` (one that plots an earlier query) is left as it is. Pure: no model call."""
+    steps = list(agenda)
+    usable = set(available)
+    added: list[str] = []
+    for group in groups:
+        declared = [_declared_tools(step) for step in steps]
+        if not any(group.after in names for names in declared):
+            continue
+        present = set().union(*declared)
+        missing = [(tool, title, does) for tool, title, does in group.steps
+                   if tool not in present and tool in usable and allows(tool)]
+        if not missing:
+            continue
+        anchors = [i for i, names in enumerate(declared) if names & group.tools]
+        at = max(anchors) + 1
+        steps[at:at] = [standard_output_step(tool, title, does, group.after)
+                        for tool, title, does in missing]
+        added.extend(tool for tool, _, _ in missing)
+    return steps, added
+
+
+def later_without(later: "list[str]", tools: "Iterable[str]") -> "list[str]":
+    """``later`` (the analyses the plan left for a later message) without the ones that ``tools``
+    now deliver, matched by the word that names each tool's output (`plot_violin` → "violin",
+    `plot_featureplot` → "feature", `get_summary` → "summary")."""
+    words: set[str] = set()
+    for tool in tools:
+        for part in str(tool).lower().split("_"):
+            if part.endswith("plot") and part != "plot":
+                part = part[:-len("plot")]
+            if part and part not in {"plot", "get", "run", "mcp", "write"}:
+                words.add(part)
+    if not words:
+        return list(later)
+    said = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(words)) + r")", re.IGNORECASE)
+    return [item for item in later if not said.search(str(item))]
+
+
+def retick_names(catalog: "Iterable[Any]") -> "list[str]":
+    """The names :func:`retick_tools` restores for ``catalog``: each tool's name, and the name its
+    server gives a registered tool (`run_clustering` for `mcp_run_clustering`), which the plan-time
+    check then renames to the catalog's (``check_plan_tooling``)."""
+    names = [str(t.name) for t in catalog]
+    return names + sorted({canonical_tool_name(n) for n in names} - set(names) - _LAB_LITERATURE_NAMES)
 
 
 def plan_tool_contracts(agenda: "list[str]", catalog: "list[Any]") -> "dict[str, str]":

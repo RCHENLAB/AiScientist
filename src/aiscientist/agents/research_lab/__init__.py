@@ -235,7 +235,10 @@ from .tooling import (  # noqa: F401
     make_run_code_tool,
     make_run_in_environment_tool,
     per_library_settings,
+    complete_standard_outputs,
+    later_without,
     plan_tool_contracts,
+    retick_names,
     retick_tools,
 )
 from .step_kinds import (  # noqa: F401
@@ -1202,6 +1205,9 @@ class ResearchLab:
             if plan_review is not None and kind == "agenda":
                 payload = self._keep_report_step(list(payload), self._apply_scope(
                     self._plan_review(question, list(payload), emit), emit))
+                # The review judges a plan against the request; a standard output it dropped as
+                # unasked is put back (see _complete_standard_outputs).
+                payload = self._complete_standard_outputs(payload, emit)
                 payload = code_gate.hold_code_steps(self, payload, emit, source="plan_review")
                 emit({"type": "pi_agenda", "agenda": payload})
 
@@ -1530,6 +1536,7 @@ class ResearchLab:
         if plan_review is None and approved_plan is None:
             agenda = self._keep_report_step(agenda, self._apply_scope(
                 self._plan_review(question, agenda, emit), emit))
+            agenda = self._complete_standard_outputs(agenda, emit)
             agenda = code_gate.hold_code_steps(self, agenda, emit, source="plan_review")
 
         # Read-back guard (deterministic). A step that only re-reads a table an earlier step wrote
@@ -5116,6 +5123,7 @@ class ResearchLab:
             # chat: what they ask for there is the newer instruction, and the PI has both.
             if not feedback:
                 payload = self._apply_scope(list(payload), emit)
+                payload = self._complete_standard_outputs(list(payload), emit)
             payload = self._ensure_report_step(list(payload), question, feedback=feedback,
                                                note=request, prior_agenda=prior_agenda, emit=emit)
             unbound = steps_missing_input(payload, input_gaps)
@@ -5214,6 +5222,30 @@ class ResearchLab:
         report = [s for s in agenda if _is_any_report_step(s)]
         kept, dropped = self._apply_scope_to([s for s in agenda if not _is_any_report_step(s)], emit)
         return kept + report
+
+    def _complete_standard_outputs(self, agenda: "list[str]", emit: EventFn) -> "list[str]":
+        """Give a plan that computes a fresh result of a server with standard outputs (an Atlas
+        query) a step for each of them it does not plan yet: the summary table and the dot, violin
+        and feature plots of the skill (``mcp_servers.json`` ``outputs``). The request sets how
+        much is planned, but a request of this kind asks for that set: Jin Li, 2026-11-30, after
+        "Check marker gene expression" planned the dot plot only and put the violin and feature
+        plots under "not in this plan". The user's limit still holds (``RunScope.allows``), and a
+        later message of a chat, which builds on what the first run delivered, gets none."""
+        if self.config.prior_work:
+            return agenda
+        from ..mcp_bridge import standard_outputs
+        try:
+            groups = standard_outputs()
+        except Exception:  # noqa: BLE001 - an unreadable registry declares no outputs
+            return agenda
+        if not groups:
+            return agenda
+        out, added = complete_standard_outputs(
+            agenda, groups, available={t.name for t in self.scientist.catalog}, allows=self._scope.allows)
+        if added:
+            self._later = later_without(self._later, added)
+            emit({"type": "plan_standard_outputs", "added": added})
+        return out
 
     def _apply_scope_to(self, agenda: list[str], emit: EventFn) -> "tuple[list[str], list[str]]":
         kept, dropped = self._scope.filter(agenda, _primary_tool)
@@ -6519,7 +6551,7 @@ class ResearchLab:
             critic = {}
         issues = [str(x).strip() for x in (critic.get("issues") or []) if str(x).strip()]
         proposed = retick_tools([str(s).strip() for s in (critic.get("revised_agenda") or [])
-                                 if str(s).strip()], [t.name for t in self.scientist.catalog])
+                                 if str(s).strip()], retick_names(self.scientist.catalog))
         if not issues and (not proposed or proposed == agenda):
             return agenda   # Critic found nothing wrong → no PI round, plan unchanged
         # ONE pass (RCHENLAB/AiScientist#122): the Critic reads the draft once, and the PI's round is
@@ -6539,9 +6571,8 @@ class ResearchLab:
         raw_pi = self._pi_turn(_PLAN_REVIEW_PI_SYSTEM, json.dumps(review))
         pi = _parse_verdict(raw_pi) or {}
         self._drafted.update(_drafted_steps(raw_pi, key="final_agenda"))
-        tool_names = [t.name for t in self.scientist.catalog]
         final = retick_tools([str(s).strip() for s in (pi.get("final_agenda") or [])
-                              if str(s).strip()], tool_names)
+                              if str(s).strip()], retick_names(self.scientist.catalog))
         if not final or len(final) > self.config.max_steps:
             return agenda   # never worse than the draft
         # Deterministic floor on how much a review may remove: it may HALVE a plan, not gut one.

@@ -14144,6 +14144,14 @@ def _lab_event_to_chat(ev: dict[str, Any]) -> list[dict[str, Any]]:
             progress("💡 Not in this plan because you did not ask for it — send any of these as "
                      "your next message and it continues from this run's results: "
                      + " · ".join(later))
+    elif t == "plan_standard_outputs":
+        # Steps the code added because the skill's server lists them as the standard outputs of the
+        # result the plan computes (mcp_servers.json ``outputs``). Said, so a step the PI did not
+        # write is not a surprise on the card.
+        added = ", ".join(f"`{name}`" for name in (ev.get("added") or []))
+        if added:
+            progress(f"📊 Also planned: {added}, the skill's standard outputs for this kind of "
+                     "request. Remove a step on the plan card if you do not need it.")
     elif t == "scope":
         # What the request itself limited the run to, read before planning (agents/scope.py). Said
         # up front, because the plan that follows is shorter than this dataset would otherwise get.

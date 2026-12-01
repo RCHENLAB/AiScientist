@@ -91,6 +91,12 @@ class Server:
     # The server's tools (wire names) that only read: no job that writes the server's state, no model
     # call on the user's account. A design or interpretation meeting's experts may call these.
     lookups: tuple[str, ...] = ()
+    # The skill's standard outputs: the tool that computes a fresh result (``after``, a wire name) and
+    # ``{wire name: step title}`` of the tools that each deliver one of its standard outputs from it.
+    # A plan that runs ``after`` plans one step for each, unless the user ruled it out (Jin Li,
+    # 2026-11-30: the Atlas plan for "show LRAT across cell types" had the dot plot only).
+    outputs_after: str = ""
+    outputs: tuple[tuple[str, str], ...] = ()
 
     def planner_name(self, wire_name: str) -> str:
         return self.prefix + (self.aliases or {}).get(wire_name, wire_name)
@@ -116,6 +122,26 @@ def _local_schema(value: Any) -> list[str]:
     return refs
 
 
+def _standard_outputs(value: Any, wire_names: "set[str]",
+                      report: str) -> "tuple[str, tuple[tuple[str, str], ...]]":
+    """A server row's ``outputs``, checked: ``{"after": <tool>, "steps": {<tool>: <step title>}}``.
+    ``("", ())`` when the row declares none."""
+    if value is None:
+        return "", ()
+    if not isinstance(value, dict) or set(value) != {"after", "steps"}:
+        raise ValueError("Invalid MCP outputs")
+    after, steps = value["after"], value["steps"]
+    if not isinstance(after, str) or after not in wire_names:
+        raise ValueError("Unknown MCP outputs tool")
+    if (not isinstance(steps, dict) or not steps
+            or any(not isinstance(title, str) or not title.strip() or len(title) > 80
+                   for title in steps.values())):
+        raise ValueError("Invalid MCP outputs steps")
+    if set(steps) - wire_names or after in steps or (report and report in steps):
+        raise ValueError("Unknown MCP outputs tool")
+    return after, tuple((name, " ".join(title.split())) for name, title in steps.items())
+
+
 def load_servers(path: Path | None = None) -> tuple[Server, ...]:
     """Read trusted deployment configuration and verify every catalog before use.
 
@@ -137,7 +163,8 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
         raise ValueError("Invalid MCP registry format")
     servers, names, tool_names, skills = [], set(), set(), set()
     required = {"name", "version", "release_tag", "image", "entrypoint", "skill", "runs_on", "tools_file", "tools_sha256"}
-    optional = {"adapter", "prefix", "timeout", "resources", "aliases", "settings_env", "report", "lookups"}
+    optional = {"adapter", "prefix", "timeout", "resources", "aliases", "settings_env", "report", "lookups",
+                "outputs"}
     for row in cfg["servers"]:
         if not isinstance(row, dict) or not required <= row.keys() or row.keys() - required - optional:
             raise ValueError("Invalid MCP server fields")
@@ -237,8 +264,11 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
                     or any(type(v) is not int or v <= 0 for v in value[:2])
                     or not isinstance(value[2], str) or not re.fullmatch(r"\d{2,3}:[0-5]\d:[0-5]\d", value[2])):
                 raise ValueError("Invalid MCP resource override")
-        data = {key: value for key, value in row.items() if key != "tools_file"}
+        after, outputs = _standard_outputs(row.get("outputs"), {tool["name"] for tool in entries},
+                                           row.get("report", ""))
+        data = {key: value for key, value in row.items() if key not in {"tools_file", "outputs"}}
         data["lookups"] = tuple(lookups)
+        data["outputs_after"], data["outputs"] = after, outputs
         servers.append(Server(**data, tools=tuple(entries)))
         names.add(row["name"])
         skills.add(row["skill"])
@@ -293,6 +323,42 @@ def report_tools() -> dict[str, str]:
     Such a report is the server's own code from the run's outputs, with no model-written text."""
     return {server.skill: server.planner_name(server.report) for server in configured_servers()
             if server.report}
+
+
+@dataclass(frozen=True)
+class StandardOutputs:
+    """The standard outputs of one server's result, in planner names (``Server.outputs``)."""
+    after: str
+    steps: tuple[tuple[str, str, str], ...]    # (planner name, step title, what the tool does)
+    tools: frozenset[str]                       # every planner name of the server but its report tool
+    skill: str
+
+
+def standard_outputs() -> tuple[StandardOutputs, ...]:
+    """The standard outputs of every configured server that declares them (``Server.outputs``)."""
+    found = []
+    for server in configured_servers():
+        if not server.outputs_after:
+            continue
+        described = {tool["name"]: str(tool.get("description") or "") for tool in server.tools}
+        found.append(StandardOutputs(
+            after=server.planner_name(server.outputs_after),
+            steps=tuple((server.planner_name(name), title, described.get(name, ""))
+                        for name, title in server.outputs),
+            tools=frozenset(server.planner_name(tool["name"]) for tool in server.tools
+                            if tool["name"] != server.report),
+            skill=server.skill))
+    return tuple(found)
+
+
+def outputs_note(server: Server) -> str:
+    """The sentence of a server's note that names its standard outputs, or ``""``."""
+    if not server.outputs_after:
+        return ""
+    names = [f"`{server.planner_name(name)}`" for name, _ in server.outputs]
+    listed = ", ".join(names[:-1]) + f" and {names[-1]}" if len(names) > 1 else names[0]
+    return (f" Standard outputs: a plan that runs `{server.planner_name(server.outputs_after)}` also "
+            f"runs {listed} on its result, each as its own step, unless the user ruled one out.")
 
 
 def protected_skill_tools(skill: str) -> list[str]:
@@ -439,7 +505,7 @@ def build_mcp_tools(executor: Any, environment_tool: Any, *, existing_names=(),
             tools.append(HarnessTool(name=server.planner_name(entry["name"]),
                                      description=f"MCP {server.name}: " + sent_description(server.name, entry),
                                      documentation=entry["description"],
-                                     server_note=adapter.description.strip(),
+                                     server_note=(adapter.description + outputs_note(server)).strip(),
                                      parameters=schema, executor=call,
                                      reads_private_data=True, category=skill.category or "mcp",
                                      provider={"provider": "mcp", "server": server.name,

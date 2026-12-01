@@ -16,6 +16,15 @@
         "write_report": "atlas_write_report"
       },
       "report": "write_report",
+      "outputs": {
+        "after": "submit_query",
+        "steps": {
+          "get_summary": "Expression summary with donor support",
+          "plot_dotplot": "Dot plots by class and cell type",
+          "plot_violin": "Violin plot of per-cell expression",
+          "plot_featureplot": "UMAP feature plot"
+        }
+      },
       "timeout": 15000,
       "resources": {
         "resolve_genes": [

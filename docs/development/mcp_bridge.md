@@ -63,6 +63,7 @@ shell entry point stays closed. A deployment can set
 | `resources` | Optional mapping from original tool name to `[cpus, mem_gb, time_limit]`. Omitted tools inherit the skill's resources. |
 | `report` | Optional original name of the server's tool that writes the report of its results in a fixed format. When a written report is wanted, the plan's report step for this server's skill calls it, and the gateway renders what it wrote instead of a model-written manuscript. |
 | `lookups` | Optional list of the server's original tool names that only read: no job that writes the server's state, no model call on the user's account. The experts of a design or interpretation meeting may call them, beside `inspect_dataset` and the literature tools; a server's other tools are never offered in a meeting. The report tool cannot be one. |
+| `outputs` | Optional standard outputs of the skill: `{"after": <tool>, "steps": {<tool>: <step title>}}`, original names. A plan for a new request that runs `after` gets one step for each listed tool it does not already plan, after the server's other steps and before the report, unless the user's limit rules it out; the server note tells the planner the same. A later message of a chat, and a plan that only reads an earlier result, get none. The report tool cannot be one. |
 
 Each snapshot is a JSON array of `{name, description, inputSchema}` objects.
 Schemas must describe objects and pass JSON Schema Draft 2020-12 validation.
@@ -237,6 +238,9 @@ produce a query's `report.md`. It is the server's `report` tool: an Atlas plan t
 wants a written report ends in an `atlas_write_report` step, and the run's
 `report/report.pdf` is that Markdown, rendered. The gateway plan step `write_report`
 (the model-written manuscript) is never dispatched to Atlas.
+Its `outputs` are `get_summary`, `plot_dotplot`, `plot_violin` and `plot_featureplot`
+after `submit_query`: a plan that runs a new query delivers the skill's table and all
+three figures, and the report only when it is asked for.
 Transport and registration are generic; `AtlasAdapter` in
 `agents/atlas_expression.py` owns these domain restrictions and outputs:
 
