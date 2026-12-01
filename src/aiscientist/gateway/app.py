@@ -4191,6 +4191,14 @@ def _continued_runs(conn: Connection, prior: "dict | None") -> "tuple[tuple[str,
     return tuple(out)
 
 
+def _continued_results(conn: Connection, prior: "dict | None") -> "tuple[tuple[str, str], ...]":
+    """``(run_id, its folder on the server)`` of the runs :func:`_continued_runs` names, in its order.
+    A run's folder on HPC3 is removed when the run ends, after its results came home; an atlas query
+    it computed is then copied back from the server copy of its ``result/``
+    (``atlas_expression.restore_earlier_query``)."""
+    return tuple((rid, str(conn.workspace / safe_name(rid))) for rid, _work in _continued_runs(conn, prior))
+
+
 def _scratch_dir(conn: Connection, kind: str, *, run_id: str | None = None) -> str:
     """Where one HPC3 job line (``analysis``, ``runcode``, ``report``, ``worker`` ...) writes its
     per-job files: the sbatch script, the args/result JSON, the Slurm log and the tool's stderr
@@ -16287,8 +16295,10 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             await asyncio.to_thread(_resolve_run_home, conn, run_id)
         code_executor = await _build_code_executor(conn, run, run_id, decisions, art, emit)
         if prior is not None and callable(getattr(code_executor, "run_in_image", None)):
-            # The atlas queries of the runs this one continues stay reachable by their query_id.
+            # The atlas queries of the runs this one continues stay reachable by their query_id: on
+            # HPC3 while a run's folder is there, else from its results on the server.
             code_executor.continued_runs = _continued_runs(conn, prior)
+            code_executor.continued_results = _continued_results(conn, prior)
         # Opt-in: run the scanpy analysis line (QC/clustering/DE/enrichment) as CPU Slurm batch jobs
         # on HPC3, reading the dataset on dfs3b in place. The dataset is used in place if it already
         # lives on dfs3b (uploads_on_hpc), else staged up once. Checkpoints accumulate in the dfs3b

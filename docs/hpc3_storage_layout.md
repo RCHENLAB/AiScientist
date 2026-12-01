@@ -153,8 +153,10 @@ A run that finishes with its reply (`done` or `incomplete`, a RetiGene curation,
 search) has its results brought home at once and its folder removed, while the session goes on
 (`app._release_finished_run`): the same copy, check and removal as at a disconnect, for that run
 alone. Its records then name the server copies, so a later message of the chat that continues from
-it reads the processed dataset from the server (copied to HPC3 again when a step there needs it),
-and an atlas query it computed is computed again when a follow-up asks for it.
+it reads the processed dataset from the server (copied to HPC3 again when a step there needs it).
+An atlas query it computed is kept in its `result/gene_expression/<query_id>/`, with the record the
+server finds it by in a hidden `.query/` that the report folder leaves out, and a follow-up that names the query copies that folder back into its own run
+(`atlas_expression.restore_earlier_query`, over SFTP) instead of computing it again.
 
 The folder stays, for the session's end, when a run in flight continues from it (also one that
 started while the results were being copied), when "Save to my data" is copying one of its

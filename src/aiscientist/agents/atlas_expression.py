@@ -5,10 +5,12 @@ owns gene resolution and analysis; the existing executor owns Slurm and transfer
 """
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
 import shlex
+from pathlib import Path
 from typing import Any, Callable
 
 from .mcp_bridge import READ_RESULT, PreparedCall
@@ -172,6 +174,22 @@ artifacts = Path(os.environ["AISCIENTIST_ARTIFACTS"])
 results = artifacts.parent / "result"
 work = os.environ.get("AISCIENTIST_WORK", "")
 linked = {mark.parent.name: mark.name[len(".linked-from-"):] for mark in root.glob("*/.linked-from-*")}
+# With the counts, the files the server needs to find the query again (its record, its state and the
+# tables it reads), in a hidden .query/ beside them: they come to the server with result/ (hidden files
+# included), the report folder leaves them out (state.json names HPC3 paths, the tables are in
+# artifacts/ already), and a later run of the chat gets the query back from there once the run's folder
+# on HPC3 is removed (link_earlier_query), instead of computing it again.
+RECORD = ("state.json", "done.json", "gene_resolution.tsv", "summary_*.tsv")
+def keep(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name("." + target.name + ".part")
+    if part.exists():
+        part.unlink()
+    try:
+        os.link(source, part)
+    except OSError:
+        shutil.copy2(source, part)
+    os.replace(part, target)
 kept = {}
 if work and Path(work).parent == artifacts.parent and results.is_dir() and not results.is_symlink():
     for state in root.glob("*/state.json"):
@@ -186,18 +204,15 @@ if work and Path(work).parent == artifacts.parent and results.is_dir() and not r
                 target.unlink()      # a computation that did not finish wrote into the file it shares
             continue
         kept[query.name] = "result/gene_expression/" + query.name + "/query.h5ad"
+        for pattern in RECORD:
+            for record in query.glob(pattern):
+                saved = target.parent / ".query" / record.name
+                if record.is_file() and not record.is_symlink() and not same_file(record, saved):
+                    keep(record, saved)
         if shared or (target.is_file() and (target.stat().st_size, target.stat().st_mtime_ns)
                       == (source.stat().st_size, source.stat().st_mtime_ns)):
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_name(".query.h5ad.part")
-        if part.exists():
-            part.unlink()
-        try:
-            os.link(source, part)
-        except OSError:
-            shutil.copy2(source, part)
-        os.replace(part, target)
+        keep(source, target)
 asked = result.get("query_id")
 if isinstance(asked, str) and asked in kept:
     result["query_file"] = kept[asked]
@@ -316,9 +331,10 @@ def link_earlier_script(dest: str, sources: "list[tuple[str, str]]") -> str:
 def link_earlier_query(query_id: str, executor: Any) -> str:
     """Make ``query_id`` reachable in this run when an earlier run of the chat that this run continues
     computed it (``executor.continued_runs``: ``(run_id, work folder on HPC3)``, newest first, set by
-    the gateway). Returns the run it was linked from, or "" when nothing was done (this run has it,
-    nothing to continue, no HPC3 session); raises ValueError when no such run has it any more, so the
-    model reads what to do instead of the server's "unknown query_id"."""
+    the gateway): linked on HPC3 while that run's folder is there, else copied from its results on the
+    server (:func:`restore_earlier_query`). Returns the run it came from, or "" when nothing was done
+    (this run has it, nothing to continue, no HPC3 session); raises ValueError when no such run has
+    it any more, so the model reads what to do instead of the server's "unknown query_id"."""
     continued = tuple(getattr(executor, "continued_runs", None) or ())
     remote = getattr(executor, "remote", None)
     work = str(getattr(executor, "work_dir", "") or "")
@@ -339,11 +355,59 @@ def link_earlier_query(query_id: str, executor: Any) -> str:
     if not getattr(done, "ok", False) or not said:
         return ""
     if said[0] == "missing":
+        restored = restore_earlier_query(query_id, executor, query_folder(work, query_id))
+        if restored:
+            return restored
         runs = ", ".join(run_id for run_id, _ in sources)
-        raise ValueError(f"query_id {query_id!r} is neither in this run nor, on HPC3, in the earlier "
-                         f"runs this chat continues ({runs}). Call submit_query with its genes to "
-                         "compute it again.")
+        raise ValueError(f"query_id {query_id!r} is neither in this run nor in the results of the "
+                         f"earlier runs this chat continues ({runs}). Call submit_query with its genes "
+                         "to compute it again.")
     return said[1] if said[0] == "linked" and len(said) > 1 else ""
+
+
+def server_query_folder(run_dir: "str | Path", query_id: str) -> Path:
+    """Where a run's query is on the server once the run's results came home: the run's ``result/``
+    as the collector kept it on HPC3, ``gene_expression/<query_id>/query.h5ad`` with the server's
+    record of it in ``.query/``."""
+    return Path(run_dir) / "result" / "gene_expression" / query_id
+
+
+def restore_earlier_query(query_id: str, executor: Any, dest: str) -> str:
+    """Copy ``query_id`` into this run's query folder ``dest`` on HPC3 from the server, where the
+    newest run this run continues that has it finished keeps it (``executor.continued_results``:
+    ``(run_id, its folder on the server)``, newest first, set by the gateway). A run's folder on HPC3
+    is removed when the run ends, after its results came home; the server answers a later message of
+    the chat from that copy. Over SFTP (``put_file``: the data transfer host, not the login node),
+    ``state.json`` last, so a copy that stopped half way is not a query to the server, and is made
+    again by the next call. Marked ``.linked-from-<run>`` like a linked query: the counts are that
+    run's result, not this one's. Returns the run, or "" when no server copy is complete."""
+    remote = getattr(executor, "remote", None)
+    if remote is None or not callable(getattr(remote, "put_file", None)):
+        return ""
+    q = shlex.quote
+    for run_id, run_dir in tuple(getattr(executor, "continued_results", None) or ()):
+        if not _RUN_ID.fullmatch(str(run_id)):
+            continue
+        folder = server_query_folder(run_dir, query_id)
+        saved, counts, record = folder / ".query", folder / "query.h5ad", folder / ".query" / "state.json"
+        try:
+            state = json.loads((saved / "done.json").read_text(encoding="utf-8")).get("state")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if (state != "COMPLETED" or not record.is_file() or record.is_symlink()
+                or not counts.is_file() or counts.is_symlink()):
+            continue
+        files = [p for pattern in _QUERY_FILES if pattern != "query.h5ad" for p in sorted(saved.glob(pattern))
+                 if p.is_file() and not p.is_symlink()] + [counts]
+        try:
+            for path in files:
+                remote.put_file(str(path), f"{dest}/{path.name}")
+            remote.exec(f"touch {q(dest)}/.linked-from-{run_id}", timeout=60)
+            remote.put_file(str(record), f"{dest}/state.json")
+        except Exception:  # noqa: BLE001 - the next run that has it, else the model is told to compute it
+            continue
+        return str(run_id)
+    return ""
 
 
 def configured_atlases() -> dict[str, str]:

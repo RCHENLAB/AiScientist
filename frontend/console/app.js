@@ -4624,8 +4624,9 @@ const visionCache = { id: null, value: null };
 
 // A run's figures in its reply (issue 115): the first few as thumbnails, each opening full size, and a
 // link to the rest in the Results panel. Only images the run wrote (its own files) are shown.
-// Six: a skill's whole set of plots fits (the Atlas query's two dot plots, violin and feature plot).
-const FIGURES_INLINE = 6;
+// Nine: a skill's whole set of plots fits: the Atlas query's two dot plots, violin and feature plot, and
+// CellQC's QC violin with a library's eight diagnostic plots (barcode rank to scDblFinder score).
+const FIGURES_INLINE = 9;
 // The run's plots, as the report counts them (reporting/figure_checks.py): figures/, and the folder an MCP
 // server draws its plots in (gene_expression/<query>/, under extra/ once the run is filed).
 const RESULT_FIGURE = /\/(?:figures|(?:extra\/)?gene_expression\/[^/]+)\/[^/]+$/;

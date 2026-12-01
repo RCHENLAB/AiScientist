@@ -224,9 +224,10 @@ const item = (path, kind = "image") => ({ name: path.split("/").pop(), kind, url
 assert.equal(figuresHtml([item("report/report.pdf", "pdf"), item("tables/de.csv", "table")]), "");
 const items = [item("data/preview.png"), item("figures/umap.png"), item("figures/dotplot.png"), item("figures/volcano.png"),
                item("figures/heatmap.png"), item("figures/qc.png"), item("figures/pca.png"), item("figures/violin.png"),
+               item("figures/rank_genes.png"), item("figures/umap_clusters.png"), item("figures/volcano_2.png"),
                item("tables/de.csv", "table")];
 const html = figuresHtml(items);
-assert.equal((html.match(/<figure /g) || []).length, 6);                           // a few thumbnails
+assert.equal((html.match(/<figure /g) || []).length, 9);                           // a few thumbnails
 assert.ok(!html.includes("data/preview.png"));                                     // figures/ first, data/ not shown
 assert.ok(html.includes('data-fv-open="/api/file/alice/run1/figures/umap.png"') && html.includes("<figcaption>umap.png</figcaption>"));
 assert.ok(html.includes("data-open-results") && html.includes("2 more figures in Results"));
@@ -244,6 +245,13 @@ assert.ok(shown.indexOf("violin_majorclass.png") < shown.indexOf("data/preview.p
 assert.ok(!shown.includes("data-open-results"));
 assert.ok(figuresHtml(atlas.slice(2).map((i) => ({ ...i, url: i.url.replace("extra/", "") }))).includes("featureplot.png"));
 assert.equal(figuresHtml([item("figures/workflow.png")]), "");                    // a run with no plot shows none
+// Production, 2026-11-30: a CellQC reply showed its QC violin only; a library's eight diagnostic plots
+// were inside report.html. Handed on under figures/ (cellqc 0.0.7), one library's whole set fits.
+const cellqc = ["violin_cellqc_after_qc", ...["barcoderank", "ambient", "violin_before", "violin_after", "nf_umi",
+  "pANN", "umap", "score"].map((n, i) => `Sample2_Ddx41_${i + 1}_${n}`)].map((n) => item(`figures/${n}.png`));
+const qc = figuresHtml([item("figures/workflow.png"), ...cellqc]);
+assert.equal((qc.match(/<figure /g) || []).length, 9);
+assert.ok(qc.includes("Sample2_Ddx41_8_score.png") && !qc.includes("data-open-results"));
 // only the run's own files: an image URL of another kind never becomes a thumbnail
 const hostile = figuresHtml([{ name: 'x"><script>', kind: "image", url: "https://evil.example/p.png" },
                              { name: 'y"><img src=x onerror=alert(1)>', kind: "image", url: "/api/file/a/r/figures/y.png" }]);

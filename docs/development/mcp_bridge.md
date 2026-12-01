@@ -18,7 +18,7 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | Server | Package version | Replaced scientific tools |
 | --- | --- | ---: |
 | `scrna-analysis` | `0.0.6` | 11 |
-| `cellqc` | `0.0.6` | 1 |
+| `cellqc` | `0.0.7` | 1 |
 | `literature` | `0.0.4` | 4 |
 | `variant-annotation` | `0.0.3` | 1 |
 | `phenotype-diagnosis` | `0.0.4` | 3 |
@@ -26,7 +26,7 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | `data-utilities` | `0.0.2` | 2 |
 
 The seven releases are published in `lijinbio/aiscientist-mcp` and paired with
-`lijinbio/aiscientist-skills` `v0.2.12`. The registry records the exact OCI digest,
+`lijinbio/aiscientist-skills` `v0.2.13`. The registry records the exact OCI digest,
 schema checksum and resource policy for every server; version tags alone are
 never executed. A new pin
 requires reviewing the published assets and updating the server registry and the
@@ -267,8 +267,12 @@ Transport and registration are generic; `AtlasAdapter` in
   cache the server keeps the table in this run's directory. The model cannot
   select a cache path or mount; the first download follows deployment network policy.
 - `gene_resolution.tsv`, `summary_*.tsv`, PDF/PNG figures and `report.md` enter
-  `artifacts/gene_expression/<query_id>/`. `query.h5ad`, logs and job state remain
-  in work storage. The executor mirrors deliverables to the website.
+  `artifacts/gene_expression/<query_id>/`. A finished query's `query.h5ad` is linked into
+  the run's `result/gene_expression/<query_id>/`, with its `state.json`, `done.json` and
+  tables in a hidden `.query/` there, which comes to the server when the run ends; a
+  follow-up run of the chat that names the query links it from the earlier run on HPC3, or
+  copies it back from the server once that run's folder is removed. Logs and job state
+  remain in work storage. The executor mirrors deliverables to the website.
 - The existing flat Atlas result fields are retained, with execution status and
   provenance protected from replacement by server data. Failed query states are
   reported as errors. Report Markdown is omitted from the transport response;
@@ -479,10 +483,11 @@ Slurm job on HPC3. It has the nine tools of 0.0.3 with two differences: the desc
 `submit_query`, and `get_summary` takes `level` as one of `majorclass`, `celltype` and
 `region_class`.
 
-The retigene-rag 0.0.6 and cellqc 0.0.6 snapshots are the same export from their released images,
-also run in a Slurm job on HPC3. retigene-rag has the twelve tools of 0.0.2: `get_gene` adds
-`inheritance` and `phenotypes`, `search_sentences` adds `aliases`, `search_passages` adds `gene`, and
-five descriptions changed. The cellqc listing is byte-identical to that of 0.0.5.
+The retigene-rag 0.0.6 snapshot is the same export from its released image, also run in a Slurm job
+on HPC3. It has the twelve tools of 0.0.2: `get_gene` adds `inheritance` and `phenotypes`,
+`search_sentences` adds `aliases`, `search_passages` adds `gene`, and five descriptions changed. The
+cellqc listing is that of 0.0.5, exported from the 0.0.6 image; 0.0.7 changes no tool definition (it
+hands each library's diagnostic plots on under `figures/`).
 
 ### Explicit ordered workflows
 

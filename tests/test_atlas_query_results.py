@@ -78,7 +78,11 @@ def test_a_finished_querys_counts_go_to_the_runs_result_folder_not_its_artifacts
     assert "not in artifacts/" in shown["query_file_note"] and "when the run ends" in shown["query_file_note"]
     assert not list((run / "artifacts").rglob("*.h5ad"))            # artifacts/ is copied after every call
     assert (run / "artifacts" / "gene_expression" / QID / "summary_majorclass.tsv").is_file()
-    assert not list((run / "result").rglob(".*"))                   # no half-written file left behind
+    assert not list((run / "result").rglob(".*.part"))              # no half-written file left behind
+    # with the counts, what the server needs to find the query again once the run's HPC3 folder is gone
+    for name in ("state.json", "done.json", "gene_resolution.tsv", "summary_majorclass.tsv"):
+        assert os.path.samefile(kept.parent / ".query" / name, query / name), name
+    assert sorted(p.name for p in kept.parent.iterdir()) == [".query", "query.h5ad"]   # its figures are in artifacts/
     # the next call of the run finds it kept and leaves it as it is
     before = kept.stat().st_ino
     _collect(tmp_path, monkeypatch, capsys, run, {"query_id": QID, "state": "COMPLETED"})
@@ -136,6 +140,8 @@ def test_the_report_folder_files_the_counts_under_datasets(tmp_path):
     from aiscientist.reporting import report_folder as R
     run = tmp_path / "1843e2dfdfe0"
     for rel, content in {f"result/gene_expression/{QID}/query.h5ad": b"H5AD counts",
+                         f"result/gene_expression/{QID}/.query/state.json": b'{"cmd": ["/dfs3b/x"]}',
+                         f"result/gene_expression/{QID}/.query/summary_majorclass.tsv": b"majorclass\tgene\n",
                          f"artifacts/extra/gene_expression/{QID}/summary_majorclass.tsv": b"majorclass\tgene\n",
                          "artifacts/report/plan.yaml": b"plan: 1\nsteps: []\n"}.items():
         (run / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +149,8 @@ def test_the_report_folder_files_the_counts_under_datasets(tmp_path):
     dest = tmp_path / "download"
     assert R.build_report_folder(run, dest) == []
     assert (dest / "results" / "datasets" / "gene_expression" / QID / "query.h5ad").read_bytes() == b"H5AD counts"
+    # the server's record of the query (HPC3 paths, a second copy of the tables) is not in the download
+    assert not [p for p in dest.rglob("*") if ".query" in p.parts or p.name == "state.json"]
 
 
 # --- a run that continues an earlier run reaches its queries ----------------------------------------
@@ -157,6 +165,12 @@ class _Login:
         self.commands.append(command)
         done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=timeout)
         return ExecResult(command, done.returncode, done.stdout, done.stderr)
+
+    def put_file(self, local_path, remote_path):
+        """SFTP to the data transfer host: the parent made, the file written."""
+        self.commands.append(f"put {Path(remote_path).name}")
+        Path(remote_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(remote_path).write_bytes(Path(local_path).read_bytes())
 
 
 def _executor(run: Path, continued) -> SimpleNamespace:
@@ -212,6 +226,71 @@ def test_a_run_that_continues_nothing_or_a_bad_query_id_asks_nothing_of_hpc3(tmp
     # the run's own query is not looked for in itself
     ex = _executor(follow, [("3a210fe6bc81", str(follow / "work"))])
     assert atlas.link_earlier_query(QID, ex) == "" and ex.remote.commands == []
+
+
+def _server_copy(server: Path, run_id: str, *, state: str | None = "COMPLETED", counts: bytes = b"H5AD counts",
+                 without: tuple[str, ...] = ()) -> Path:
+    """A run's results on the server once they came home: ``<run>/result/gene_expression/<query>/``."""
+    folder = server / run_id / "result" / "gene_expression" / QID
+    _query(folder / ".query", state=state, counts=counts)
+    (folder / ".query" / "dotplot_majorclass.png").unlink()
+    (folder / ".query" / "query.h5ad").rename(folder / "query.h5ad")
+    for name in without:
+        (folder / name if name == "query.h5ad" else folder / ".query" / name).unlink()
+    return folder
+
+
+def _ended(tmp_path, *, results) -> tuple[Path, SimpleNamespace]:
+    """A follow-up whose earlier run ended: its folder on HPC3 is gone, its results are on the server."""
+    earlier, follow = _run(tmp_path, "1843e2dfdfe0"), _run(tmp_path, "3a210fe6bc81")
+    ex = _executor(follow, [("1843e2dfdfe0", str(earlier / "work"))])
+    ex.continued_results = tuple(results)
+    return follow, ex
+
+
+def test_a_query_of_a_run_that_ended_comes_back_from_the_server(tmp_path):
+    server = tmp_path / "server"
+    copy = _server_copy(server, "1843e2dfdfe0")
+    follow, ex = _ended(tmp_path, results=[("1843e2dfdfe0", str(server / "1843e2dfdfe0"))])
+    assert atlas.link_earlier_query(QID, ex) == "1843e2dfdfe0"
+    here = _data(follow) / QID
+    for name in ("state.json", "done.json", "gene_resolution.tsv", "summary_majorclass.tsv"):
+        assert (here / name).read_bytes() == (copy / ".query" / name).read_bytes(), name
+    assert (here / "query.h5ad").read_bytes() == (copy / "query.h5ad").read_bytes()
+    assert (here / ".linked-from-1843e2dfdfe0").is_file()           # the earlier run's result, not this run's
+    # copied over SFTP, state.json last: a copy that stopped half way is not a query to the server
+    puts = [c for c in ex.remote.commands if c.startswith("put ")]
+    assert puts[-1] == "put state.json" and "put query.h5ad" in puts
+    assert not any("cp " in c or "rsync" in c for c in ex.remote.commands)
+    # it is there now: the next call that names it changes nothing
+    ex.remote.commands.clear()
+    assert atlas.link_earlier_query(QID, ex) == "" and not any(c.startswith("put ") for c in ex.remote.commands)
+
+
+def test_the_newest_ended_run_with_a_finished_copy_is_the_one_used(tmp_path):
+    server = tmp_path / "server"
+    _server_copy(server, "bbbb", without=("query.h5ad",))             # its counts were not kept
+    _server_copy(server, "aaaa", counts=b"older")
+    follow, ex = _ended(tmp_path, results=[("bbbb", str(server / "bbbb")), ("aaaa", str(server / "aaaa"))])
+    assert atlas.link_earlier_query(QID, ex) == "aaaa"
+    assert (_data(follow) / QID / "query.h5ad").read_bytes() == b"older"
+
+
+@pytest.mark.parametrize("copy", ["none", "unfinished", "no record", "upload fails"])
+def test_without_a_complete_server_copy_the_model_is_told_to_compute_it_again(tmp_path, copy):
+    server = tmp_path / "server"
+    if copy == "unfinished":
+        _server_copy(server, "1843e2dfdfe0", state="FAILED")
+    elif copy in ("no record", "upload fails"):
+        _server_copy(server, "1843e2dfdfe0", without=("state.json",) if copy == "no record" else ())
+    follow, ex = _ended(tmp_path, results=[("1843e2dfdfe0", str(server / "1843e2dfdfe0"))])
+    if copy == "upload fails":
+        def refuse(*_a):
+            raise OSError("transfer host unreachable")
+        ex.remote.put_file = refuse
+    with pytest.raises(ValueError, match="submit_query"):
+        atlas.link_earlier_query(QID, ex)
+    assert not (_data(follow) / QID / "state.json").exists()
 
 
 def _own_files(monkeypatch, run: Path, submit: str) -> None:
@@ -298,5 +377,8 @@ def test_the_gateway_names_the_continued_runs_work_folders_newest_first(tmp_path
         ("bbbb", f"{root}/sessions/sess2/runs/bbbb/analysis/work"),
         ("aaaa", f"{root}/sessions/sess1/runs/aaaa/analysis/work"))
     assert gw._continued_runs(conn, None) == ()
+    # and where each one's results are on the server, once its folder on HPC3 is removed
+    assert gw._continued_results(conn, prior) == (("bbbb", str(tmp_path / "bbbb")), ("aaaa", str(tmp_path / "aaaa")))
     monkeypatch.setenv("AISCIENTIST_HPC_WORK", "/dfs3b/shared/work")
     assert gw._continued_runs(conn, prior) == ()
+    assert gw._continued_results(conn, prior) == ()
