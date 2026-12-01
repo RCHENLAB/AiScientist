@@ -4624,12 +4624,20 @@ const visionCache = { id: null, value: null };
 
 // A run's figures in its reply (issue 115): the first few as thumbnails, each opening full size, and a
 // link to the rest in the Results panel. Only images the run wrote (its own files) are shown.
-const FIGURES_INLINE = 4;
+// Six: a skill's whole set of plots fits (the Atlas query's two dot plots, violin and feature plot).
+const FIGURES_INLINE = 6;
+// The run's plots, as the report counts them (reporting/figure_checks.py): figures/, and the folder an MCP
+// server draws its plots in (gene_expression/<query>/, under extra/ once the run is filed).
+const RESULT_FIGURE = /\/(?:figures|(?:extra\/)?gene_expression\/[^/]+)\/[^/]+$/;
+// The workflow schematic is not a result: it stays in the Results panel. It used to take one of the
+// thumbnails and push one of the Atlas plots (the violin) out of the reply (staging, 2026-11-30).
+const WORKFLOW_FIGURE = /\/figures\/workflow\.[A-Za-z]+$/;
 function figuresHtml(items) {
-  const figs = (items || []).filter((i) => i && i.kind === "image" && typeof i.url === "string" && /^\/api\/file\//.test(i.url));
+  const figs = (items || []).filter((i) => i && i.kind === "image" && typeof i.url === "string" && /^\/api\/file\//.test(i.url)
+    && !WORKFLOW_FIGURE.test(i.url));
   if (!figs.length) return "";
-  // The ones under figures/ first: a plot is the answer, an image in data/ or process/ is not.
-  figs.sort((a, b) => (/\/figures\//.test(b.url) ? 1 : 0) - (/\/figures\//.test(a.url) ? 1 : 0));
+  // The run's plots first: a plot is the answer, an image in data/ or process/ is not.
+  figs.sort((a, b) => (RESULT_FIGURE.test(b.url) ? 1 : 0) - (RESULT_FIGURE.test(a.url) ? 1 : 0));
   const shown = figs.slice(0, FIGURES_INLINE);
   return `<div class="msg-figures">` + shown.map((f) =>
     `<figure class="msg-figure"><img src="${escapeHtml(f.url)}" alt="${escapeHtml(f.name || "figure")}" loading="lazy" ` +

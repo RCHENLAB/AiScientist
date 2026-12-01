@@ -223,13 +223,27 @@ def test_a_runs_figures_appear_in_its_reply_a_few_at_a_time_with_the_rest_one_cl
 const item = (path, kind = "image") => ({ name: path.split("/").pop(), kind, url: "/api/file/alice/run1/" + path });
 assert.equal(figuresHtml([item("report/report.pdf", "pdf"), item("tables/de.csv", "table")]), "");
 const items = [item("data/preview.png"), item("figures/umap.png"), item("figures/dotplot.png"), item("figures/volcano.png"),
-               item("figures/heatmap.png"), item("figures/qc.png"), item("tables/de.csv", "table")];
+               item("figures/heatmap.png"), item("figures/qc.png"), item("figures/pca.png"), item("figures/violin.png"),
+               item("tables/de.csv", "table")];
 const html = figuresHtml(items);
-assert.equal((html.match(/<figure /g) || []).length, 4);                           // a few thumbnails
+assert.equal((html.match(/<figure /g) || []).length, 6);                           // a few thumbnails
 assert.ok(!html.includes("data/preview.png"));                                     // figures/ first, data/ not shown
 assert.ok(html.includes('data-fv-open="/api/file/alice/run1/figures/umap.png"') && html.includes("<figcaption>umap.png</figcaption>"));
 assert.ok(html.includes("data-open-results") && html.includes("2 more figures in Results"));
 assert.ok(!figuresHtml(items.slice(1, 3)).includes("data-open-results"));          // nothing left over: no link
+// Staging, 2026-11-30: an Atlas run's reply showed the workflow schematic and three of its four plots, and
+// the violin sat behind "1 more figure in Results". The schematic is not a result, and a server's plots
+// (gene_expression/<query>/, under extra/ once filed) are the run's plots, ahead of data/.
+const atlas = ["figures/workflow.png", "data/preview.png",
+  ...["dotplot_celltype", "dotplot_majorclass", "featureplot", "violin_majorclass"].map(
+    (n) => `extra/gene_expression/HRCA__LRAT/${n}.png`)].map((p) => item(p));
+const shown = figuresHtml(atlas);
+assert.equal((shown.match(/<figure /g) || []).length, 5);
+assert.ok(!shown.includes("workflow.png") && shown.includes("violin_majorclass.png"));
+assert.ok(shown.indexOf("violin_majorclass.png") < shown.indexOf("data/preview.png"));
+assert.ok(!shown.includes("data-open-results"));
+assert.ok(figuresHtml(atlas.slice(2).map((i) => ({ ...i, url: i.url.replace("extra/", "") }))).includes("featureplot.png"));
+assert.equal(figuresHtml([item("figures/workflow.png")]), "");                    // a run with no plot shows none
 // only the run's own files: an image URL of another kind never becomes a thumbnail
 const hostile = figuresHtml([{ name: 'x"><script>', kind: "image", url: "https://evil.example/p.png" },
                              { name: 'y"><img src=x onerror=alert(1)>', kind: "image", url: "/api/file/a/r/figures/y.png" }]);
