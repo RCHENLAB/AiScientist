@@ -176,6 +176,9 @@ class HPCSettings:
     # (stage_out, hpc_gc.clean_session); at the next connect, the same for earlier sessions. Off
     # leaves all of it to the age sweep above.
     session_cleanup: bool = True
+    # When a run has finished (its reply sent), bring that run's results home and remove its folder
+    # on HPC3 at once, instead of waiting for the session to end. Needs session_cleanup.
+    release_finished_runs: bool = True
 
     # --- LLM serving backend ------------------------------------------------
     # "vllm" (Apptainer container, OpenAI-compatible /v1) — the default and only
@@ -509,6 +512,8 @@ class HPCSettings:
             temp_ttl_days=_int("AISCIENTIST_TEMP_TTL_DAYS", cls.temp_ttl_days),
             session_cleanup=(os.environ.get("AISCIENTIST_SESSION_CLEANUP", "1").strip().lower()
                              not in ("0", "false", "no", "off")),
+            release_finished_runs=(os.environ.get("AISCIENTIST_RELEASE_FINISHED_RUNS", "1").strip().lower()
+                                   not in ("0", "false", "no", "off")),
             llm_backend=os.environ.get("AISCIENTIST_LLM_BACKEND", cls.llm_backend).strip().lower(),
             vllm_model=os.environ.get("AISCIENTIST_VLLM_MODEL", cls.vllm_model),
             vllm_image=os.environ.get("AISCIENTIST_VLLM_IMAGE", cls.vllm_image),

@@ -9,8 +9,8 @@ A run on HPC3 writes three kinds of files. Only the first two are results:
   step, as before; the run is published from that copy.
 * ``result/``: what the run hands on, too large for the bundle: the processed dataset
   (``<input>.processed.<time>.<run>.h5ad`` and its ``.json`` record) and CellQC's result folder.
-  Copied home by this module when the session ends, every file under ``result/``, whether or not a
-  record names it.
+  Copied home by this module when the run ends (or, for a run that did not finish, when its session
+  ends), every file under ``result/``, whether or not a record names it.
 * Everything else is machinery and never comes back: ``work/`` (the AnnData checkpoints a step reads
   from the one before), the copies of the inputs, the synced source, job scripts and their
   args/result JSON, the agent's shell home and downloads.

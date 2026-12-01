@@ -131,7 +131,7 @@ in one step. A bound dataset the run cannot use is named to the planner with the
 
 A run's deliverables (report, figures, tables) come back to `analysis_results/` (or
 `AISCIENTIST_RESULTS_DIR`) after each step. Its processed dataset and CellQC's result folder stay
-beside the run, on HPC3 for an HPC3 run, until the session ends: then they are copied into the run's
+beside the run, on HPC3 for an HPC3 run, until the run ends: then they are copied into the run's
 folder here (`<results>/<account>/<run_id>/result/`), each file checked by size and its SHA-256
 recorded in `<run_id>/stage_out.json`, before the HPC3 folder is removed (what counts as a result,
 and how the removal checks it, is in [`hpc3_storage_layout.md`](hpc3_storage_layout.md)). They stay
@@ -142,10 +142,10 @@ on the Runs page does the same later. Saving one makes it a dataset:
 
 - kept on HPC3: copied back in the background into a new `users/<account>/datasets/<uuid>/original/`,
   each file checked by size, and listed when it is all there. The request answers 202 at once, and
-  the console shows the copy's progress and says when the dataset is in Files → Datasets. At the
-  session's end the saved copy stands for the HPC3 file, which is not copied a second time. While
-  the copy home is still running or failed, the run's folder is kept at disconnect, and the next
-  connect brings it home;
+  the console shows the copy's progress and says when the dataset is in Files → Datasets. When the
+  run's results come home, the saved copy stands for the HPC3 file, which is not copied a second
+  time. While the copy home is still running or failed, the run's folder is kept, and the session's
+  end or the next connect brings it home;
 - kept on the gateway host (a run that computed here, or one whose session has ended): moved there.
 
 ## Moving existing datasets
@@ -193,8 +193,8 @@ paths. Numeric ids stay valid.
   kept beside it that was not saved), then its row and its result's metadata. Refused while the run
   or a run continuing it is executing, while its result is being copied to the user's data, and
   while a dataset row points inside the folder. Datasets saved from the run stay; its model calls stay
-  in the account's usage; its HPC3 working folder goes with the session's other runs when the
-  session ends.
+  in the account's usage; its HPC3 working folder went when the run ended, or goes with the
+  session's other runs when the session ends.
 - **Cancel an upload**: its partial and temporary files go.
 - **An interrupted upload** stays resumable for `AISCIENTIST_UPLOAD_TTL_SECONDS` (default 86400,
   24 hours) after its last write, from this browser or another one of the account's. After that a

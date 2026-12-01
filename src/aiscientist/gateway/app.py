@@ -334,6 +334,10 @@ class RunState:
         # reads a file inside the EARLIER run's HPC3 folder for as long as it runs, so the session
         # cleanup must not remove that folder under it (see _session_cleanup_targets).
         self.continues: str | None = None
+        # Set when the run has finished with its reply: when its scope closes, its results are
+        # brought home and its HPC3 folder is removed (_release_finished_run). A run that failed or
+        # was stopped keeps its folder until the session ends: "continue" resumes from it.
+        self.release_on_end = False
         # Where this run is now, for the System page (gateway/run_monitor.py). Started with the run
         # (``_watch_run``); None for a scope that never ran.
         self.monitor: "run_monitor.RunMonitor | None" = None
@@ -396,6 +400,9 @@ class Connection:
         # runs' HPC3 folders and nobody else's (see _session_cleanup_targets). Unbounded on
         # purpose, unlike ``runs`` below: a run that fell out of this could never be cleaned up.
         self.hpc_run_ids: dict[str, None] = {}
+        # One release of a finished run's HPC3 folder at a time, and the session's end waits for
+        # one in progress (_release_finished_run, _end_session_cleanup).
+        self.release_lock = threading.Lock()
         # The session cleanup script staged on HPC3 at connect (None = stage it when needed).
         self.session_clean_script: str | None = None
         # Set once the cleanup has been queued, so a repeated disconnect does not reach for an
@@ -585,6 +592,10 @@ class Connection:
             self.finished_streams[key] = run.stream
             while len(self.finished_streams) > 16:
                 self.finished_streams.pop(next(iter(self.finished_streams)))
+        if run.release_on_end and run.run_id:
+            run.release_on_end = False
+            threading.Thread(target=_release_finished_run, args=(self, run.run_id),
+                             name=f"release-{run.run_id}", daemon=True).start()
 
     def live_run_for(self, conversation_id: str | None) -> RunState | None:
         """This conversation's run in flight, if any (what the per-chat 409 guard checks). A run
@@ -1507,11 +1518,93 @@ def _end_session_cleanup(conn: Connection) -> dict:
     return result
 
 
+def _release_finished_run(conn: Connection, run_id: str) -> dict:
+    """Bring a finished run's results home from HPC3 and remove its folder there, while the session
+    goes on: the session's end (:func:`_end_session_cleanup`) for one run. Yijun, 2026-11-30: a
+    run's results come back to the server when the run ends, and HPC3 keeps only what a run still
+    in progress uses.
+
+    The run's ``result/`` is copied and checked (``stage_out``: the run's records then name the
+    server copies, so a follow-up reads those), and a batch job removes the folder after hashing the
+    HPC3 files against that copy. The folder stays for the session's end when something reads it
+    (a run in flight, or one continuing from it), when "Save to my data" is copying one of its
+    results, when the copy failed, or when it is an earlier session's folder. Talks to HPC3: run it
+    in a thread. Never raises."""
+    st = conn.settings
+    if (conn.mock or conn.executor is None or not st.session_cleanup or not st.release_finished_runs
+            or not getattr(conn, "shared_root_ok", False) or not _RUN_ID_RE.fullmatch(run_id or "")):
+        return {"status": "skipped"}
+
+    with conn.release_lock:
+        if conn.ending or conn.session_cleaned or run_id not in conn.hpc_run_ids:
+            return {"status": "skipped"}
+        try:
+            home = _run_home(conn, run_id)
+
+            def releasable() -> bool:
+                return (run_id in _session_cleanup_targets(conn)["runs"]
+                        and not _result_being_saved(conn, run_id)
+                        and not _saved_plan_reads(conn, home.root))
+
+            if home.layout != "session" or home.session_id != conn.id or not releasable():
+                return {"status": "kept"}
+            verify, failed = _stage_out_runs(conn, [run_id])
+            if failed:
+                return {"status": "failed"}
+            # The copy takes minutes for a large result: a follow-up may have started from it since.
+            if not releasable():
+                return {"status": "kept"}
+            result = _compute(conn).clean_up(run_dirs={run_id: home.root}, verify=verify,
+                                             tag=f"{_session_tag(conn)}-{run_id}",
+                                             log_name=f"clean-run-{run_id}.log")
+        except Exception as exc:  # noqa: BLE001 - the session's end takes the folder instead
+            print(f"[stage-out] run {run_id} not released: {type(exc).__name__}: {exc}")
+            return {"status": "error", "error": str(exc)}
+        if result.get("status") in ("submitted", "nothing"):
+            conn.hpc_run_ids.pop(run_id, None)
+        if result.get("status") == "submitted":
+            conn.emit("info", "storage",
+                      f"Run {run_id}: its results are on the server, so its working folder on HPC3 "
+                      f"is being removed (job {result.get('job_id')}; the job checks the results "
+                      "against the server copy first).")
+        elif result.get("status") == "error":
+            conn.emit("warning", "storage",
+                      f"Run {run_id}: its working folder on HPC3 could not be queued for removal "
+                      f"({result.get('error', 'unknown error')}); it is removed when this session ends.")
+        return result
+
+
+def _saved_plan_reads(conn: Connection, root: str) -> bool:
+    """Does a plan of this account saved for review (its run ``awaiting_plan``) name a file under the
+    HPC3 folder ``root``? Such a run is not executing, so it holds nothing, but its approval starts
+    it from the paths it saved: a follow-up planned from the processed dataset of a run that had just
+    ended. An unreadable saved plan counts as one that does."""
+    if not (_AUTH_ENABLED and conn.app_user_id):
+        return False
+    from .db import session_scope
+    from .models import Run
+    with session_scope() as session:
+        waiting = [r.run_id for r in session.query(Run).filter(
+            Run.user_id == conn.app_user_id, Run.status == "awaiting_plan")]
+    prefix = root.rstrip("/") + "/"
+    for rid in waiting:
+        state = conn.workspace / safe_name(rid) / "artifacts" / "process" / "run_state.json"
+        try:
+            if prefix in state.read_text(encoding="utf-8"):
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 def _finish_disconnect(conn: Connection) -> None:
     """The part of a disconnect that may take minutes: results home, cleanup queued, SSH closed.
     Runs in a worker thread; the reply to ``/api/disconnect`` does not wait for it."""
     try:
-        _end_session_cleanup(conn)
+        with conn.release_lock:         # a finished run's release in progress ends first
+            _end_session_cleanup(conn)
     finally:
         try:
             if conn.executor:
@@ -1560,6 +1653,12 @@ def _held_runs_and_sessions(conn: Connection) -> "tuple[set[str], set[str]]":
     return runs, sessions
 
 
+# The run statuses that mean a run has ended for good: its results can come home and its HPC3 folder
+# can go. ``incomplete`` is a run written up before every step converged, and ``failed`` a corpus
+# scan or literature search that failed: neither is continued from its checkpoints.
+_ENDED_RUN_STATUSES = ("done", "incomplete", "cancelled", "error", "failed")
+
+
 def _recover_earlier_runs(conn: Connection) -> dict:
     """At connect: bring home the results earlier sessions of this account left on HPC3, then queue
     the removal of those runs' folders and of the account's ended session folders (issue 6:
@@ -1567,8 +1666,8 @@ def _recover_earlier_runs(conn: Connection) -> dict:
 
     Which runs: every run folder of this HPC3 account, in a session folder it owns
     (``sessions/<id>/runs/<run_id>``) or in the retired ``Temp/<user>/analysis/``, that is a run of
-    this account (its folder is in the account's results), has ended on the server (``done``,
-    ``cancelled`` or ``error``: an ``interrupted`` run may still be continued from the middle, which
+    this account (its folder is in the account's results), has ended on the server (one of
+    :data:`_ENDED_RUN_STATUSES`: an ``interrupted`` run may still be continued from the middle, which
     needs its checkpoints), and that no live or ending session in this process holds. Which session
     folders: those of this account's sessions that ended (their records), cleared but for their
     runs and logs. Nothing is done while any of the account's AiScientist jobs is queued or running
@@ -1607,7 +1706,7 @@ def _recover_earlier_runs(conn: Connection) -> dict:
                     homes.setdefault(parts[2], hpc_layout.session_run(st.shared_root, parts[0], parts[2]))
         mine = [r for r in sorted(homes) if r not in held_runs and (conn.workspace / r).is_dir()]
         ended = auth_routes.run_statuses(conn.app_user_id, mine) if mine else {}
-        candidates = [r for r in mine if ended.get(r) in ("done", "cancelled", "error")
+        candidates = [r for r in mine if ended.get(r) in _ENDED_RUN_STATUSES
                       and not _result_being_saved(conn, r)]
         closed = {str(r.get("connection_id") or "") for r in session_state.load_records(conn.workspace)
                   if r.get("closed_at") and r.get("hpc_user") in ("", _hpc_user(conn))}
@@ -4128,9 +4227,9 @@ def _dataset_holds(rd: dict) -> str:
 
 def _keep_for(days: Any, until_disconnect: bool) -> str:
     """How long a run's handed-on files stay where the run left them, as the words after "kept":
-    on HPC3 until the session ends, when they are copied to the run's folder on the server
-    (``stage_out``), and by age otherwise."""
-    return ("until the session ends, then with the run on the server" if until_disconnect
+    on HPC3 until the run ends, when they are copied to the run's folder on the server
+    (``stage_out``, :func:`_release_finished_run`), and by age otherwise."""
+    return ("until the run ends, then with the run on the server" if until_disconnect
             else f"for {days} days")
 
 
@@ -7315,8 +7414,9 @@ async def delete_storage(payload: dict, request: Request) -> JSONResponse:
     if not storage_delete.allowed(path, [path_ for _, path_ in _storage_areas(conn)]):
         return JSONResponse({"error": "Refusing to delete outside your own HPC3 directories."}, status_code=403)
     if path == _temp_base(conn):
-        return JSONResponse({"error": "This is the folder of the session you are in; it is removed when the "
-                                      "session ends, after its results are copied to the server."},
+        return JSONResponse({"error": "This is the folder of the session you are in: each run's folder in "
+                                      "it is removed when the run ends, after its results are copied to "
+                                      "the server, and the rest when the session ends."},
                             status_code=409)
     try:
         if conn.mock:
@@ -11151,6 +11251,7 @@ async def _run_corpus_scan(conn: Connection, req: LabRequest,
         _finish_run_record(conn, run_id, "done", str(art),
                            f"{n_genes} " + ("haploinsufficient genes" if cur.built_in else f"genes, {cur.name}")
                            + " (RetiGene curation)")
+        run.release_on_end = True
         conn.push({"type": "chat_done"})
         return None
     except GatewayError as exc:
@@ -12407,6 +12508,7 @@ async def _run_literature(conn: Connection, req: LabRequest, route: Any = None, 
                        " (RetiGene corpus and PubMed)" if any(p.passages for p in papers) else " (PubMed)"))
                    if papers else "Literature search: no papers found")
         _finish_run_record(conn, run_id, "done", str(art), summary)
+        run.release_on_end = True
         emit("success", "literature", f"{summary}" + (f" ({len(queries)} queries)." if pubmed else "."))
         conn.push({"type": "chat_done"})
         return None
@@ -14939,7 +15041,7 @@ async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dic
     labels and embeddings of the later ones, is written as ``<input>.processed.<time>.<run>.h5ad``
     next to the run's checkpoints (on HPC3 for an HPC3 run: it is not pulled back), and a pointer
     plus a per-cell table land in ``artifacts``. It stays as long as the run's process files do
-    (on HPC3: until the session disconnects, ``temp_ttl_days`` at most); "save to my data" makes
+    (on HPC3: until the run ends, when it is copied to the run's folder on the server); "save to my data" makes
     it one of the user's datasets (:func:`_save_run_result`).
     Best-effort: an export that fails costs the dataset, never the run."""
     from ..tools.api import EXPORT_RESULT_DATASET, export_result_dataset, result_dataset_name
@@ -17135,6 +17237,9 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         run_status = "done" if (result and result.converged) else "incomplete"
         _finish_run_record(conn, run_id, run_status, str(art),
                            result.final_answer if result else None)
+        # The reply and the files are out: when the scope closes, the results come home and the
+        # run's HPC3 folder goes (_release_finished_run).
+        run.release_on_end = True
         if skill_request is not None:
             # Last, once the reply, the reports and the files are out: the summary is for the team.
             # Still inside the run, so its one classify call is billed and counted with the run's

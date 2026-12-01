@@ -348,9 +348,182 @@ def test_the_report_bundle_is_staged_in_the_runs_own_folder(gw, tmp_path):
     assert gw._build_report_render_fn(conn).remote_base == f"{ROOT}/sessions/{conn.id}/reports"
 
 
-def test_what_a_run_hands_on_says_it_goes_to_the_server_with_the_session(gw):
-    assert gw._keep_for(3, True) == "until the session ends, then with the run on the server"
+def test_what_a_run_hands_on_says_it_goes_to_the_server_when_the_run_ends(gw):
+    assert gw._keep_for(3, True) == "until the run ends, then with the run on the server"
     assert gw._keep_for(7, False) == "for 7 days"
+
+
+# --- a finished run: its results come home and its HPC3 folder goes when it ends ---------------
+# Yijun, 2026-11-30: results come back to the server when the run ends, and HPC3 keeps only what a
+# run still in progress uses. On prod, run 27915b26836c's query.h5ad sat in its HPC3 result/ for as
+# long as the session stayed connected, and its reply called the file missing.
+
+def _staged(gw, monkeypatch, *, failed=(), during=None):
+    """Stand in for the copy home: record what was copied; ``during`` runs while it copies."""
+    copied: list[str] = []
+
+    def stage_out_runs(conn, run_ids, **kw):
+        run_ids = list(run_ids)
+        copied.extend(run_ids)
+        if during is not None:
+            during()
+        return ({r: f"sha\t1\t{r}.h5ad" for r in run_ids if r not in failed},
+                [r for r in run_ids if r in failed])
+
+    monkeypatch.setattr(gw, "_stage_out_runs", stage_out_runs)
+    return copied
+
+
+def test_a_finished_run_comes_home_and_its_folder_goes(gw, tmp_path, monkeypatch):
+    conn = _conn(gw, tmp_path)
+    conn.session_clean_script = f"{ROOT}/bin/tester/session_clean.sh"
+    said: list[str] = []
+    conn.emit = lambda level, stage, text, **k: said.append(text)
+    copied = _staged(gw, monkeypatch)
+    _finished(conn, "aaa111")
+    _finished(conn, "bbb222")
+    out = gw._release_finished_run(conn, "aaa111")
+    assert out["status"] == "submitted" and copied == ["aaa111"]
+    (submit,) = conn.executor.sbatch
+    assert f"--run-dir {ROOT}/sessions/{conn.id}/runs/aaa111" in submit
+    assert "bbb222" not in submit and "--session-dir" not in submit     # only this run; app/ and inputs/ stay
+    assert "--verify-dir" in submit                 # the job checks the HPC3 files against the copy first
+    assert list(conn.hpc_run_ids) == ["bbb222"]     # the session's end does not name it again
+    assert any("aaa111" in t and "8123456" in t for t in said)
+
+
+def test_end_run_starts_the_release_only_for_a_run_that_finished(gw, tmp_path, monkeypatch):
+    import threading
+    conn = _conn(gw, tmp_path)
+    started: list[str] = []
+    done = threading.Event()
+
+    def fake(c, run_id):
+        started.append(run_id)
+        done.set()
+
+    monkeypatch.setattr(gw, "_release_finished_run", fake)
+    _finished(conn, "stopped")                      # failed or stopped: "continue" resumes from it
+    run = conn.begin_run("conv", "aaa111")
+    run.release_on_end = True
+    conn.end_run(run)
+    assert done.wait(5) and started == ["aaa111"]
+    conn.end_run(run)                               # idempotent: one release
+    assert started == ["aaa111"]
+
+
+def test_a_finished_runs_folder_stays_while_something_reads_it(gw, tmp_path, monkeypatch):
+    conn = _conn(gw, tmp_path)
+    copied = _staged(gw, monkeypatch)
+    _finished(conn, "first1")
+    live = conn.begin_run("conv", "second")
+    live.continues = "first1"                       # it reads first1's processed dataset on HPC3
+    conn.chat_running = True
+    assert gw._release_finished_run(conn, "first1") == {"status": "kept"}
+    assert copied == [] and conn.executor.sbatch == [] and "first1" in conn.hpc_run_ids
+
+
+def test_a_follow_up_that_starts_during_the_copy_keeps_the_folder(gw, tmp_path, monkeypatch):
+    conn = _conn(gw, tmp_path)
+
+    def follow_up():
+        conn.begin_run("conv", "second").continues = "first1"
+        conn.chat_running = True
+
+    copied = _staged(gw, monkeypatch, during=follow_up)
+    _finished(conn, "first1")
+    assert gw._release_finished_run(conn, "first1") == {"status": "kept"}
+    assert copied == ["first1"] and conn.executor.sbatch == []          # home, and still there
+    assert "first1" in conn.hpc_run_ids             # the session's end removes it
+
+
+def test_a_plan_saved_for_review_that_reads_the_folder_keeps_it(gw, tmp_path, monkeypatch):
+    conn = _conn(gw, tmp_path)
+    copied = _staged(gw, monkeypatch)
+    _finished(conn, "first1")
+    roots: list[str] = []
+    monkeypatch.setattr(gw, "_saved_plan_reads", lambda c, root: roots.append(root) or True)
+    assert gw._release_finished_run(conn, "first1") == {"status": "kept"}
+    assert roots == [f"{ROOT}/sessions/{conn.id}/runs/first1"] and copied == []
+
+
+def test_a_saved_plan_names_the_folders_it_reads(gw, tmp_path, monkeypatch):
+    import importlib
+    pytest.importorskip("sqlalchemy")
+    from aiscientist.gateway import auth_routes, db, models
+    monkeypatch.setenv("AISCIENTIST_DATABASE_URL", f"sqlite:///{tmp_path / 'history.db'}")
+    importlib.reload(db)
+    importlib.reload(models)
+    importlib.reload(auth_routes)
+    db.init_db()
+    try:
+        with db.session_scope() as s:
+            user = models.User(username="tester", password_hash="unused")
+            s.add(user)
+            s.commit()
+            s.add(models.Run(user_id=user.id, run_id="second", question="DE", status="awaiting_plan"))
+            s.add(models.Run(user_id=user.id, run_id="third", question="QC", status="done"))
+            s.commit()
+            uid = user.id
+        conn = _conn(gw, tmp_path)
+        conn.app_user_id = uid
+        monkeypatch.setattr(gw, "_AUTH_ENABLED", True)
+        first = f"{ROOT}/sessions/{conn.id}/runs/first1"
+        for rid, text in (("second", f'{{"hpc_primary": "{first}/analysis/result/x.processed.h5ad"}}'),
+                          ("third", f'{{"hpc_primary": "{ROOT}/sessions/{conn.id}/runs/other2/x.h5ad"}}')):
+            state = conn.workspace / rid / "artifacts" / "process" / "run_state.json"
+            state.parent.mkdir(parents=True)
+            state.write_text(text)
+        assert gw._saved_plan_reads(conn, first) is True
+        assert gw._saved_plan_reads(conn, f"{ROOT}/sessions/{conn.id}/runs/other2") is False   # run done
+        assert gw._saved_plan_reads(conn, f"{ROOT}/sessions/{conn.id}/runs/first") is False    # a prefix only
+    finally:
+        db.reset()
+
+
+def test_a_finished_run_whose_copy_failed_keeps_its_folder(gw, tmp_path, monkeypatch):
+    conn = _conn(gw, tmp_path)
+    _staged(gw, monkeypatch, failed=("aaa111",))
+    _finished(conn, "aaa111")
+    assert gw._release_finished_run(conn, "aaa111") == {"status": "failed"}
+    assert conn.executor.sbatch == [] and "aaa111" in conn.hpc_run_ids
+
+
+def test_a_run_in_an_earlier_sessions_folder_is_left_for_the_sessions_end(gw, tmp_path, monkeypatch):
+    from aiscientist.gateway import hpc_layout
+    conn = _conn(gw, tmp_path)
+    copied = _staged(gw, monkeypatch)
+    _finished(conn, "aaa111")
+    conn.run_homes["aaa111"] = hpc_layout.session_run(ROOT, "earlier1", "aaa111")
+    assert gw._release_finished_run(conn, "aaa111") == {"status": "kept"}
+    assert copied == [] and conn.executor.sbatch == []
+
+
+def test_no_release_when_off_or_the_session_is_ending(gw, tmp_path, monkeypatch):
+    monkeypatch.setenv("AISCIENTIST_RELEASE_FINISHED_RUNS", "0")
+    assert HPCSettings.from_env().release_finished_runs is False
+    monkeypatch.delenv("AISCIENTIST_RELEASE_FINISHED_RUNS")
+    assert HPCSettings.from_env().release_finished_runs is True
+    copied = _staged(gw, monkeypatch)
+    for kw in ({"release_finished_runs": False}, {"session_cleanup": False}):
+        conn = _conn(gw, tmp_path / str(len(copied)), **kw)
+        _finished(conn, "aaa111")
+        assert gw._release_finished_run(conn, "aaa111") == {"status": "skipped"}
+    conn = _conn(gw, tmp_path / "ending")
+    _finished(conn, "aaa111")
+    conn.ending = True                              # the disconnect brings it home with the rest
+    assert gw._release_finished_run(conn, "aaa111") == {"status": "skipped"}
+    conn.ending = False
+    conn.mock = True
+    assert gw._release_finished_run(conn, "aaa111") == {"status": "skipped"}
+    assert copied == []
+
+
+def test_a_finished_but_unconverged_run_is_recovered_at_the_next_connect(gw):
+    """Run 9cddddfe9aaf (incomplete, 11-14) kept 335 MB on HPC3 for 16 days: the next connect took
+    only done, cancelled and error runs home."""
+    assert {"done", "incomplete", "failed", "cancelled", "error"} == set(gw._ENDED_RUN_STATUSES)
+    assert "interrupted" not in gw._ENDED_RUN_STATUSES and "running" not in gw._ENDED_RUN_STATUSES
 
 
 # --- the script itself, against a real tree ------------------------------------------------------

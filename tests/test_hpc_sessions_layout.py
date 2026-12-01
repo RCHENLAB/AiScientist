@@ -226,6 +226,26 @@ def test_the_cleanup_takes_a_run_folder_only_when_its_results_are_home(tmp_path)
     assert (s2 / "runs" / "r1" / "analysis" / "work" / "c.h5ad").exists()
 
 
+def _read_only(tree: Path) -> None:
+    """As a session's app/ arrives on HPC3: a copy of an installed release, folders r-x, files r--."""
+    for p in sorted(tree.rglob("*"), reverse=True):
+        p.chmod(0o555 if p.is_dir() else 0o444)
+    tree.chmod(0o555)
+
+
+def test_a_read_only_copy_of_the_app_is_removed_too(tmp_path):
+    """HPC3, 2026-11-30: every session left its app/ behind ("rm: cannot remove ... Permission
+    denied"), because the copy keeps the release's read-only folders."""
+    root, s = _session_tree(tmp_path)
+    (s / "app" / "aiscientist" / "tools").mkdir()
+    (s / "app" / "aiscientist" / "tools" / "sdk.py").write_text("x")
+    _read_only(s / "app" / "aiscientist")
+    out = _clean(root, "--session-dir", str(s), "--quiet")
+    assert out.returncode == 0, out.stderr
+    assert "could not remove" not in out.stderr
+    assert sorted(p.name for p in s.iterdir()) == ["logs", "manifest.json", "runs"]
+
+
 @pytest.mark.parametrize("bad", ["/etc", "{root}/sessions/s1/../s2", "{root}/sessions", "{root}/Temp/tester"])
 def test_a_session_folder_must_be_one_under_sessions(tmp_path, bad):
     root, _s = _session_tree(tmp_path)
@@ -282,6 +302,21 @@ def test_the_sweep_clears_cold_sessions_keeps_results_and_the_live_one(tmp_path)
         "logs/sweep.log", "manifest.json", "runs/r1/analysis/result/x.h5ad"]
     assert not empty.exists()                       # nothing but logs: the session is over
     assert (live / "app").exists()                  # a live session is never swept
+
+
+@pytest.mark.skipif(not _gnu_tools(), reason="the sweeper needs GNU find/touch (as on HPC3)")
+def test_the_sweep_removes_an_ended_session_whose_app_is_read_only(tmp_path):
+    root, s = _session_tree(tmp_path)
+    (s / "runs" / "r1" / "analysis" / "result" / "x.h5ad").unlink()      # its results are home
+    _read_only(s / "app")
+    old = time.time() - 10 * 86400
+    for p in root.rglob("*"):
+        os.utime(p, (old, old), follow_symlinks=False)
+    out = subprocess.run(["bash", str(SWEEP), "--root", str(root), "--ttl-days", "3", "--user", "tester",
+                          "--quiet"], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "could not remove" not in out.stderr
+    assert not s.exists()                           # the session is over, and so is its folder
 
 
 @pytest.mark.skipif(not _gnu_tools(), reason="the sweeper needs GNU find/touch (as on HPC3)")

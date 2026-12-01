@@ -153,6 +153,13 @@ removed=0
 missing=0
 kept=0
 
+# A folder is made writable by its owner before it is removed: a session's app/ is a copy of a
+# release, whose read-only folders rm cannot empty (it said "Permission denied" and the folder
+# stayed). chmod -R does not follow the links inside it.
+writable() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then chmod -R u+w -- "$1" 2>/dev/null || true; fi
+}
+
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum -- "$1" | cut -d' ' -f1
@@ -222,6 +229,7 @@ remove_dir() {
     if [ "$DRY" -eq 1 ]; then
         echo "would remove: ${target}"
     else
+        writable "$target"
         rm -rf -- "$target" || { echo "aiscientist_session_clean: could not remove ${target}" >&2; return; }
         [ "$QUIET" -eq 1 ] || echo "removed: ${target}"
     fi
@@ -279,6 +287,7 @@ for SESSION_DIR in ${SESSION_DIRS[@]+"${SESSION_DIRS[@]}"}; do
             if [ "$DRY" -eq 1 ]; then
                 echo "would remove: ${child}"
             elif [ -d "$child" ] && [ ! -L "$child" ]; then
+                writable "$child"
                 rm -rf -- "$child" || echo "aiscientist_session_clean: could not remove ${child}" >&2
             else
                 rm -f -- "$child" || echo "aiscientist_session_clean: could not remove ${child}" >&2

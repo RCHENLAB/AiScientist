@@ -1,8 +1,8 @@
 # HPC3 storage layout and cleanup
 
-Where AiScientist keeps its files on HPC3, and what removes them: each session's own folder, removed
-when the session ends once its runs' results are on the server; a sweep of what sessions left after
-3 days; and, on the user's word, a Delete in the console's Storage tab and the removal of originals
+Where AiScientist keeps its files on HPC3, and what removes them: each run's folder, removed when the
+run ends once its results are on the server; each session's own folder, removed when the session
+ends; a sweep of what sessions left after 3 days; and, on the user's word, a Delete in the console's Storage tab and the removal of originals
 whose data is now kept on the server. The inventory of the shared assets (containers, environments,
 model weights) is in [`hpc3_assets.md`](hpc3_assets.md).
 
@@ -32,8 +32,9 @@ HPC3 holds environments, images, model weights and one folder per session
     │                         started, when it is removed
     ├── app/                  the AiScientist package its jobs import, copied at the first job
     ├── scripts/              the housekeeping scripts staged from deploy/hpc3/
-    ├── logs/                 their logs: sweep.log, clean.log, clean-earlier.log, deletes/,
-    │                         originals/, stageout/ (the manifests a cleanup checks)
+    ├── logs/                 their logs: sweep.log, clean.log, clean-earlier.log,
+    │                         clean-run-<run_id>.log, deletes/, originals/, stageout/ (the
+    │                         manifests a cleanup checks)
     ├── inputs/               copies of the server datasets its runs read (read-only to the jobs)
     ├── shell-home/           $HOME inside the agent's run_shell sandbox
     ├── downloads/            the agent's fetch_url default
@@ -86,7 +87,7 @@ A run on HPC3 writes three kinds of files, and only the first two are results:
 | Files | What they are | When they come back |
 |---|---|---|
 | `runs/<run_id>/analysis/artifacts/` | the report, figures, tables and the run's record | after every step, to `<AISCIENTIST_RESULTS_DIR>/<owner>/<run_id>/artifacts/`; the run is published from that copy |
-| `runs/<run_id>/analysis/result/` | what the run hands on that is too large for the bundle: the processed dataset (`<input>.processed.<time>.<run>.h5ad` and its `.json` record) and CellQC's result folder | when the session ends, every file under `result/`, to `<AISCIENTIST_RESULTS_DIR>/<owner>/<run_id>/result/` |
+| `runs/<run_id>/analysis/result/` | what the run hands on that is too large for the bundle: the processed dataset (`<input>.processed.<time>.<run>.h5ad` and its `.json` record) and CellQC's result folder | when the run ends (for a run that failed or was stopped, when its session ends), every file under `result/`, to `<AISCIENTIST_RESULTS_DIR>/<owner>/<run_id>/result/` |
 | everything else | `work/` (the AnnData checkpoints each step reads from the one before), the copies of the inputs, the synced source, job scripts and their args/result JSON, the shell's home and downloads | never |
 
 The run's job logs (`*.out`, `*.err` and `*.log` of each of its jobs, up to 20 MB each) come back
@@ -106,7 +107,7 @@ How a result is brought home (`gateway/stage_out.py`):
    for a run that computed on the server.
 4. The removal on HPC3 gets the manifest and hashes each HPC3 file again on a compute node: a run
    folder is removed only when every file under its `result/` is in the manifest with the same size
-   and checksum (see *When a session disconnects*).
+   and checksum (see *When a run ends* and *When a session disconnects*).
 
 A result brought home stays with its run on the server until the run is deleted (**Runs →
 Delete**). It is not removed after `AISCIENTIST_CHECKPOINT_TTL_DAYS` like the `result/` of a run that
@@ -146,6 +147,22 @@ status recovery instead refuses a missing original RunHome, so it cannot query a
 empty task namespace. The gateway decides this
 once per run and session, with one `test -d` (`app._resolve_run_home`).
 
+## When a run ends
+
+A run that finishes with its reply (`done` or `incomplete`, a RetiGene curation, a literature
+search) has its results brought home at once and its folder removed, while the session goes on
+(`app._release_finished_run`): the same copy, check and removal as at a disconnect, for that run
+alone. Its records then name the server copies, so a later message of the chat that continues from
+it reads the processed dataset from the server (copied to HPC3 again when a step there needs it),
+and an atlas query it computed is computed again when a follow-up asks for it.
+
+The folder stays, for the session's end, when a run in flight continues from it (also one that
+started while the results were being copied), when "Save to my data" is copying one of its
+results, when the copy failed, or when it is an earlier session's folder. A run that failed or was
+stopped keeps its folder until the session ends: "continue" resumes it from its checkpoints. The
+removal is a batch job like a disconnect's (log `logs/clean-run-<run_id>.log`).
+`AISCIENTIST_RELEASE_FINISHED_RUNS=0` leaves every run to the session's end.
+
 ## When a session disconnects
 
 The sweep removes by age, and only when the same user connects again. A disconnect removes by
@@ -176,7 +193,9 @@ the sweep removes them.
 `deploy/hpc3/aiscientist_session_clean.sh`, staged to the session's `scripts/session_clean.sh` at
 connect. `/api/disconnect` submits it as one `sbatch --wrap` on the `standard` partition (job
 `aiscientist-sessionclean-<ucinetid>`, log `logs/clean.log`); the job copies the script to the
-node's scratch first, since it removes the folder it was staged in. The gateway decides the targets
+node's scratch first, since it removes the folder it was staged in. It makes each folder writable
+by its owner before removing it, as the sweep does: `app/` is a copy of an installed release,
+whose folders are read-only. The gateway decides the targets
 (`app._session_cleanup_targets`) and the script removes exactly those: it never lists a directory to
 choose what to delete, and it acts only on folders its user owns. `tests/test_session_cleanup.py`
 and `tests/test_hpc_sessions_layout.py` run the script against a real directory tree.
@@ -220,8 +239,8 @@ the login:
 
 * It lists the run folders of the account's HPC3 user, in the session folders it owns and in
   `Temp/<ucinetid>/analysis/`, and takes each run that is a run of this account (its folder is in
-  the account's results), has ended on the server (`done`, `cancelled` or `error`), and is not held
-  by a live or ending session.
+  the account's results), has ended on the server (`done`, `incomplete`, `failed`, `cancelled` or
+  `error`), and is not held by a live or ending session.
 * An `interrupted` run is left alone: it may still be continued from the middle, which needs its
   checkpoints. So is a folder of another account or another deployment sharing the HPC3 account.
 * It also takes the folders of the account's sessions that ended (their records), to clear them as
@@ -483,6 +502,7 @@ Other removals still run on a login node over the SSH session:
 | `AISCIENTIST_HPC_SHARED_ROOT` | `/dfs3b/ruic20_lab/software/AiScientist` | the shared root |
 | `AISCIENTIST_TEMP_TTL_DAYS` | `3` | age after which an untouched session folder (or `Temp/` unit) is swept, results kept; `0` disables the sweep |
 | `AISCIENTIST_SESSION_CLEANUP` | `1` | bring a session's results home and remove its folder when it disconnects, and those of earlier sessions at the next connect; `0` leaves them to the sweep, which keeps each run's `result/` |
+| `AISCIENTIST_RELEASE_FINISHED_RUNS` | `1` | bring a finished run's results home and remove its folder when the run ends; `0` leaves it to the session's end |
 | `AISCIENTIST_HPC_PYDEPS` | unset | `envs/analysis-pydeps`, added to the analysis jobs' import path |
 | `AISCIENTIST_LAB_ENVIRONMENTS` | `1` | offer `request_environment` and `environment=`; `0` turns lab environments off |
 | `AISCIENTIST_ENV_APPROVAL` | `ask` | `ask`: a card for each new environment; `auto`: build without asking |

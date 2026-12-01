@@ -73,6 +73,9 @@ def test_a_finished_querys_counts_go_to_the_runs_result_folder_not_its_artifacts
     assert kept.read_bytes() == b"H5AD counts"
     assert os.path.samefile(kept, query / "query.h5ad")            # linked: the counts are not copied
     assert shown["query_file"] == f"result/gene_expression/{QID}/query.h5ad"
+    # The model is told it will not find the file among the artifacts (prod run 27915b26836c called a
+    # missing query.h5ad a data-integrity problem in its reply).
+    assert "not in artifacts/" in shown["query_file_note"] and "when the run ends" in shown["query_file_note"]
     assert not list((run / "artifacts").rglob("*.h5ad"))            # artifacts/ is copied after every call
     assert (run / "artifacts" / "gene_expression" / QID / "summary_majorclass.tsv").is_file()
     assert not list((run / "result").rglob(".*"))                   # no half-written file left behind

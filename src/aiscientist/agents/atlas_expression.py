@@ -155,7 +155,7 @@ for state in root.glob("*/state.json"):
                 shutil.copy2(source, target)
 # The per-cell counts of a finished query (query.h5ad) are a result of the run. They go to the run's
 # result/ folder beside work/ and artifacts/, which comes to the server with CellQC's matrices when the
-# session ends; artifacts/ is copied after every call and is no place for a file of gigabytes. A hard
+# run ends; artifacts/ is copied after every call and is no place for a file of gigabytes. A hard
 # link where the file system allows one, else a copy, through a hidden name. A query an earlier run of
 # this chat computed (linked in by the gateway, marked .linked-from-<run>) is that run's result.
 def finished(query):
@@ -201,6 +201,9 @@ if work and Path(work).parent == artifacts.parent and results.is_dir() and not r
 asked = result.get("query_id")
 if isinstance(asked, str) and asked in kept:
     result["query_file"] = kept[asked]
+    result["query_file_note"] = ("query_file is in the run's result/ folder where the query ran, not in "
+                                 "artifacts/: it is copied to the run's folder on the server when the "
+                                 "run ends. Not finding it among the artifacts is expected.")
 if isinstance(asked, str) and asked in linked:
     result["from_run"] = linked[asked]
 # Save the complete response as evidence before bounding the transport envelope.
@@ -225,7 +228,7 @@ if "rows" in result:
         result["rows_note"] = (f"{result['rows_omitted']} rows are not shown. get_summary with gene set to one "
                                "gene ranks that gene alone; read_text reads full_table a page at a time.")
 if len(json.dumps(result)) > 14000:
-    result = {k: result[k] for k in ("state", "query_id", "query_file", "from_run")
+    result = {k: result[k] for k in ("state", "query_id", "query_file", "query_file_note", "from_run")
               if k in result and len(json.dumps(result[k])) < 1000}
     result.update(response_omitted=True, full_result="gene_expression/mcp_result.json")
 atlas = Path(os.environ["ATLAS_H5AD"])

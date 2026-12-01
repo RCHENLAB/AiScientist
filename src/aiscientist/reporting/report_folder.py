@@ -87,7 +87,7 @@ MCP_PREFIX = ("artifacts", "extra", "mcp")
 _UI_CLAUSE = re.compile(r"[;,]\s*see the (?:optional )?technical details(?: in (?:the )?Downloads(?: panel)?)?"
                         r"(?=[.\s]|$)", re.I)
 _UI_SENTENCE = re.compile(r"Save to my data|Downloads panel|\bin Downloads\b|\bRuns\s*→|\bkept on (?:HPC3|the server)\b"
-                          r"|\bsaved in your data\b|until the session ends|Optional technical details", re.I)
+                          r"|\bsaved in your data\b|until the (?:session|run) ends|Optional technical details", re.I)
 
 
 @dataclass

@@ -100,6 +100,13 @@ removed=0
 kept=0
 held=0
 
+# A folder is made writable by its owner before it is removed: a session's app/ is a copy of a
+# release, whose read-only folders rm cannot empty (it said "Permission denied" and the folder
+# stayed). chmod -R does not follow the links inside it.
+writable() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then chmod -R u+w -- "$1" 2>/dev/null || true; fi
+}
+
 # True when SOMETHING in the subtree (including the dir itself) is newer than the cutoff.
 is_warm() {
     [ -n "$(find "$1" -newer "$STAMP" -print -quit 2>/dev/null)" ]
@@ -125,6 +132,7 @@ sweep_unit() {
             if [ "$DRY" -eq 1 ]; then
                 echo "would remove: ${child}"
             else
+                writable "$child"
                 rm -rf -- "$child" || echo "aiscientist_temp_gc: could not remove ${child}" >&2
             fi
         done
@@ -135,6 +143,7 @@ sweep_unit() {
     if [ "$DRY" -eq 1 ]; then
         echo "would remove: ${unit}"
     else
+        writable "$unit"
         rm -rf -- "$unit" || { echo "aiscientist_temp_gc: could not remove ${unit}" >&2; return; }
         [ "$QUIET" -eq 1 ] || echo "removed: ${unit}"
     fi
@@ -145,6 +154,7 @@ remove_path() {
     if [ "$DRY" -eq 1 ]; then
         echo "would remove: $1"
     elif [ -d "$1" ] && [ ! -L "$1" ]; then
+        writable "$1"
         rm -rf -- "$1" || echo "aiscientist_temp_gc: could not remove $1" >&2
     else
         rm -f -- "$1" || echo "aiscientist_temp_gc: could not remove $1" >&2
@@ -275,6 +285,7 @@ if [ "$RETIRE" -eq 1 ] && [ "$DRY" -eq 0 ]; then
     if [ ! -e "$t" ] || rmdir "$t" 2>/dev/null; then
         for d in "${ROOT%/}/pysrc/${ONLY_USER}" "${ROOT%/}/bin/${ONLY_USER}"; do
             if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
+                writable "$d"
                 rm -rf -- "$d" && { [ "$QUIET" -eq 1 ] || echo "retired: ${d}"; retired=$((retired + 1)); }
             fi
         done

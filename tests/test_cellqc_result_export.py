@@ -305,7 +305,7 @@ def test_the_gateway_names_the_directory_and_says_how_long_it_is_kept(tmp_path, 
     assert json.loads(p.read_text())["name"] == out["name"]
     (level, msg), = said
     assert level == "success" and "11 files" in msg and "1 per-library .h5ad" in msg
-    assert "until the session ends, then with the run on the server" in msg
+    assert "until the run ends, then with the run on the server" in msg
     # a run without CellQC says nothing
     assert gw._stamp_cellqc_result(_run_conn(tmp_path), "other", {}, True, lambda *a: said.append(a)) is None
     assert len(said) == 1
