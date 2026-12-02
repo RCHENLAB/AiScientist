@@ -29,7 +29,7 @@ from aiscientist.agents.research_lab.tooling import (
 from tests.test_mcp_bridge import SCHEMA, write_config
 
 _ATLAS = ["resolve_genes", "submit_query", "query_status", "get_summary", "plot_dotplot",
-          "plot_violin", "plot_featureplot", "atlas_write_report", "list_queries"]
+          "plot_violin", "plot_featureplot", "atlas_write_report", "atlas_list_queries"]
 # The first plan of Jin's run ae904d01bf51 (v0.4.25), shortened.
 _JIN = ["**Resolve marker symbols** — Map the lens markers to atlas genes with `resolve_genes`.",
         "**Stream marker counts** — Start a query with `submit_query` on the resolved markers.",

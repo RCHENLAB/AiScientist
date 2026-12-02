@@ -8,7 +8,7 @@ from functools import lru_cache
 from typing import Any, Callable, Iterable
 from ..tool_schema import TOOL_NAME, NAME_LEFT, NAME_RIGHT, REPORT_TOOL, PlanParameters, plan_parameters
 from ..plan_doc import PlanDoc, PlanStep, call_settings, check_plan
-from ..tool_names import canonical_tool_name
+from ..tool_names import STATUS_TOOLS, canonical_tool_name
 from ..skills import Skill, get_skill, refresh_skills
 from ..research_harness import HarnessContext, HarnessTool, server_notes
 
@@ -770,13 +770,19 @@ def _planner_tool_description(tool: HarnessTool) -> str:
     return tool.description + (" Declared defaults: " + "; ".join(defaults) if defaults else "")
 
 
+# Arguments a plan never sets: which analysis folder a call writes to, and whether it recomputes a
+# finished result. The Scientist sends them per call; listed for every MCP tool they were about 1,100
+# characters of the planner's prompt (RCHENLAB/AiScientist#155).
+_UNPLANNED_SETTINGS = frozenset({"analysis_id", "rerun"})
+
+
 def _planner_tool_settings(tool: Any) -> str:
     """The settings a tool takes, for the draft's tool list, so the PI can name a step's settings in
     its structured steps: ``' Settings: min_genes (integer), flavor (string: seurat/cell_ranger)'``."""
     props = (getattr(tool, "parameters", None) or {}).get("properties") or {}
     bits = []
     for name, spec in list(props.items())[:24]:
-        if not isinstance(spec, dict):
+        if not isinstance(spec, dict) or name in _UNPLANNED_SETTINGS:
             continue
         kind = str(spec.get("type") or "any")
         if spec.get("enum"):
@@ -789,7 +795,10 @@ def _planner_tools_block(catalog: "Iterable[HarnessTool]", input_gaps: "dict[str
     """The planner's list of the tools the Scientist can run: one line per tool (a tool whose input
     is not attached says so), the report step, then each server's note once (issue 155)."""
     from .step_kinds import _REPORT_TOOL_LINE      # step_kinds imports this module
-    tools = [t for t in catalog if t.name != "finish"]
+    # A server's ``*_job_status`` tool polls a task its other tools started: the platform waits for
+    # the task, so no plan step is a poll, and the planner is not shown them (issue 155). The
+    # Scientist still has them.
+    tools = [t for t in catalog if t.name != "finish" and canonical_tool_name(t.name) not in STATUS_TOOLS]
     lines = "\n".join(
         f"- {t.name}: {_planner_tool_description(t)}" + _planner_tool_settings(t)
         + (f" [CANNOT RUN IN THIS CHAT: {input_gaps[t.name]} Do not plan it.]"

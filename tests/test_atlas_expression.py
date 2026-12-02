@@ -245,7 +245,7 @@ def test_all_nine_exact_signatures(release):
         "resolve_genes": {"genes", "atlas"}, "submit_query": {"genes", "atlas", "rerun"},
         "query_status": {"query_id"}, "get_summary": {"query_id", "level", "gene", "top"},
         "plot_dotplot": {"query_id"}, "plot_violin": {"query_id", "groupby"},
-        "plot_featureplot": {"query_id"}, "atlas_write_report": {"query_id"}, "list_queries": set(),
+        "plot_featureplot": {"query_id"}, "atlas_write_report": {"query_id"}, "atlas_list_queries": set(),
     }
     for name, fields in expected.items():
         assert set(catalog[name].parameters["properties"]) == fields
@@ -363,7 +363,7 @@ def test_large_response_survives_stdout_tail(release, tmp_path, monkeypatch, cap
         assert compact["response_omitted"]
     runner = Runner()
     monkeypatch.setattr(runner, "run_in_image", lambda *a, **kw: {"status": "ok", "stdout": _tail(stdout, 20000)})
-    response = tools(runner)["list_queries"].executor({}, HarnessContext(workspace=tmp_path))
+    response = tools(runner)["atlas_list_queries"].executor({}, HarnessContext(workspace=tmp_path))
     assert response["status"] == "ok"
     assert "stdout" not in response
     assert json.loads((tmp_path / "manifest.json").read_text())["atlas"]["version"] == "heca/v2026.11"

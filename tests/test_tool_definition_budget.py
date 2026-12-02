@@ -20,7 +20,7 @@ from aiscientist.agents.research_lab.tooling import _planner_tools_block
 
 ROOT = Path(__file__).resolve().parents[1]
 TURN_BUDGET = 95_000         # characters of tool definitions sent with one Scientist turn
-PLANNER_BUDGET = 45_000      # characters of the planner's tool list (102,156 before #155)
+PLANNER_BUDGET = 40_000      # characters of the planner's tool list (102,156 before #155)
 ENTRIES = [(server.name, entry) for server in configured_servers() for entry in server.tools]
 
 
@@ -65,7 +65,10 @@ def _finishing_chat(seen):
 def test_tool_definitions_fit_the_budget(sizes, catalog):
     report = sizes.measure(catalog)
     table = sizes.render(report)
-    assert report["turn"]["mcp_tools"] == report["planner"]["mcp_tools"] == len(ENTRIES), table
+    # The planner is shown every MCP tool but the servers' ``*_job_status`` polls (the platform polls).
+    polls = [entry for _server, entry in ENTRIES if entry["name"].endswith("_job_status")]
+    assert report["turn"]["mcp_tools"] == len(ENTRIES), table
+    assert report["planner"]["mcp_tools"] == len(ENTRIES) - len(polls) and len(polls) == 7, table
     assert report["turn"]["chars"] <= TURN_BUDGET, table
     assert report["planner"]["chars"] <= PLANNER_BUDGET, table
     assert report["turn"]["mcp_parts"]["page"] == report["turn"]["mcp_parts"]["note"] == 0, table
@@ -222,3 +225,19 @@ def test_carried_sentences_are_in_the_page_and_not_yet_in_the_short_part(key):
         assert normalized(sentence) in normalized(page), "no longer in the page: review this entry"
         assert normalized(sentence) not in normalized(short), "the server's short part says it now: remove the entry"
         assert normalized(sentence) in sent_description(server, entry)
+
+
+def test_the_planner_is_not_shown_polls_or_plumbing(catalog):
+    """A plan step is an analysis: the platform waits for a task and polls it, and it chooses the
+    analysis folder and whether to recompute. The Scientist keeps every one of those tools and
+    arguments; the planner's list leaves them out (issue 155)."""
+    text = _planner_tools_block(catalog, {})
+    names = {t.name for t in catalog}
+    assert "mcp_scrna_job_status" in names and "- mcp_scrna_job_status:" not in text
+    assert "- mcp_cellqc_job_status:" not in text and "- mcp_literature_job_status:" not in text
+    assert "- query_status:" in text and "- curation_status:" in text      # a step can wait on these
+    line = next(row for row in text.splitlines() if row.startswith("- mcp_run_de:"))
+    assert "groupby (string)" in line and "stratify_by (string)" in line
+    assert "analysis_id" not in line and "rerun" not in line
+    # The Atlas server's list_queries is offered under a name that says whose queries it lists.
+    assert "- atlas_list_queries:" in text and "- list_queries:" not in text

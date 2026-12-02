@@ -207,10 +207,12 @@ def measure(catalog: list) -> dict[str, Any]:
                             "servers": {}}
     planner: dict[str, Any] = {"chars": 0, "local_tools": 0, "local_chars": 0, "mcp_tools": 0,
                                "mcp_chars": 0, "mcp_parts": dict.fromkeys(PLANNER_PARTS, 0), "servers": {}}
+    text = _planner_text(catalog)
     for tool in catalog:
         chars = len(json.dumps(tool.schema()))
         turn["chars"] += chars
-        line = _planner_line(tool) if tool.name != "finish" else ""
+        # A tool the planner is not shown (``finish``, a server's ``*_job_status``) has no line.
+        line = _planner_line(tool) if f"\n- {tool.name}: " in "\n" + text else ""
         if tool.name not in entries:
             turn["local_tools"] += 1
             turn["local_chars"] += chars
@@ -230,6 +232,8 @@ def measure(catalog: list) -> dict[str, Any]:
         for part in PARTS:
             row[part] += parts[part]
             turn["mcp_parts"][part] += parts[part]
+        if not line:
+            continue
         # The tool's planner line: its description (the parts above, as plain text), the settings it
         # takes, and the rest (``- <name>: ``, ``MCP <server>: ``, the declared defaults, the newline).
         described = _description_parts(tool, server, entry)
@@ -247,7 +251,6 @@ def measure(catalog: list) -> dict[str, Any]:
             planner["mcp_parts"][part] += line_parts[part]
     reader = any(t.name == "read_tool_source" for t in catalog)
     turn["system_notes_chars"] = len(_server_notes(catalog, reader=reader))
-    text = _planner_text(catalog)
     planner_notes = _server_notes([t for t in catalog if t.name != "finish"], reader=False)
     planner["chars"] = len(text)
     planner["notes_chars"] = len(planner_notes) if planner_notes and planner_notes in text else 0

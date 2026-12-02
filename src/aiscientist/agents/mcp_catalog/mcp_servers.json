@@ -13,7 +13,8 @@
       "tools_sha256": "8874ebabca12a0372988692fcf40598922c2d4e47b9ebe19236e3cf4e77deaeb",
       "adapter": "atlas-expression",
       "aliases": {
-        "write_report": "atlas_write_report"
+        "write_report": "atlas_write_report",
+        "list_queries": "atlas_list_queries"
       },
       "report": "write_report",
       "outputs": {

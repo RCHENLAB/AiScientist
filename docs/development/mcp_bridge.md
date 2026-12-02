@@ -232,8 +232,10 @@ docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19
 
 Its skill is `explore-atlas-expression-with-aiscientist-mcp`. The nine planner names
 are `resolve_genes`, `submit_query`, `query_status`, `get_summary`,
-`plot_dotplot`, `plot_violin`, `plot_featureplot`, `atlas_write_report` and `list_queries`.
-`atlas_write_report(query_id)` calls the server's unchanged `write_report` tool to
+`plot_dotplot`, `plot_violin`, `plot_featureplot`, `atlas_write_report` and `atlas_list_queries`.
+`atlas_list_queries` is the server's `list_queries`: its description says only "Queries in this
+server's data directory", so without the `atlas_` the model read it as a listing of the run's own
+results. `atlas_write_report(query_id)` calls the server's unchanged `write_report` tool to
 produce a query's `report.md`. It is the server's `report` tool: an Atlas plan that
 wants a written report ends in an `atlas_write_report` step, and the run's
 `report/report.pdf` is that Markdown, rendered. The gateway plan step `write_report`

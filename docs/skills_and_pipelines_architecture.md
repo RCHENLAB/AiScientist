@@ -466,7 +466,7 @@ export, execution policy and the supported CPU-only boundary. The other 23
 application tools retain their existing implementations.
 
 Follow `resolve_genes` -> `submit_query` -> `query_status`
--> `get_summary`, the three plot tools -> `atlas_write_report`; `list_queries` lists
+-> `get_summary`, the three plot tools -> `atlas_write_report`; `atlas_list_queries` lists
 only this run's queries. Pass all requested names together, unchanged. Report
 CRALBP -> RLBP1 (alias), ABCR -> ABCA4 (previous symbol), rho -> RHO (case), and
 any unresolved or ambiguous names from the server. Report donor support with
