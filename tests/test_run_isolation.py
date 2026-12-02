@@ -256,6 +256,39 @@ def test_followup_without_conversation_id_uses_connection_last_run(tmp_path):
         conn, gw_app.LabRequest(connection_id=conn.id, question="tweak it")) is not None
 
 
+def test_a_followup_with_the_same_whole_atlas_attached_continues_the_run_that_read_a_file_of_it(tmp_path):
+    """A chat with a whole shared version attached (HECA): the first run picked one file of it, so it
+    recorded that file as what it bound. The next message sends the version's folder again. That is the
+    same dataset, so the message follows that run up: it keeps the file and reaches the run's atlas
+    queries. Before, it was a new study that asked for the file again and could not reach the query
+    (staging, 2026-12-01)."""
+    conn = _conn(tmp_path)
+    folder = "/srv/shared-datasets/heca/v2026.11.2"
+    art = _seed_bundle(conn, "runX", dataset_path=f"{folder}/HRCA_scRNA_allcells.h5ad")
+    state = json.loads((art / "process" / "run_state.json").read_text())
+    state["bound_primary"] = f"{folder}/HRCA_scRNA_allcells.h5ad"
+    (art / "process" / "run_state.json").write_text(json.dumps(state), encoding="utf-8")
+    conn.last_run_by_conversation["conv-1"] = "runX"
+
+    def follow_up(path, *, whole=True):
+        req = gw_app.LabRequest(connection_id=conn.id, question="now the violin by cell type",
+                                conversation_id="conv-1")
+        req._shared_resolved = [{"whole": whole, "role": "reference",
+                                 "entries": [{"path": path, "name": path.rsplit("/", 1)[-1]}]}]
+        return gw_app._followup_target(conn, req)
+
+    target = follow_up(folder)
+    assert target is not None and target[0] == "runX"
+    assert follow_up(folder + "/") is not None
+    # Another version of the atlas, or another file of it named on its own, is another dataset.
+    assert follow_up("/srv/shared-datasets/heca/v2026.11.1") is None
+    assert follow_up(f"{folder}/HRCA_snRNA_allcells.h5ad", whole=False) is None
+    # A folder of the user's own that holds the file is not a shared version: compared as before.
+    own = gw_app.LabRequest(connection_id=conn.id, question="now the violin by cell type",
+                            conversation_id="conv-1", datasets=[{"path": folder, "name": "v2026.11.2"}])
+    assert gw_app._followup_target(conn, own) is None
+
+
 # --- prior run recognised across a gateway restart (DB fallback) --------------
 
 @pytest.fixture

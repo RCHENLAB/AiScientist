@@ -9582,7 +9582,13 @@ def _binds_other_dataset(req: LabRequest, state: dict) -> bool:
     # says nothing about whether the user changed datasets.
     bound_then = str(state.get("bound_primary") or "")
     if new_primary and bound_then:
-        return new_primary.rstrip("/") != bound_then.rstrip("/")
+        new, then = new_primary.rstrip("/"), bound_then.rstrip("/")
+        # A whole shared version (an atlas) is bound as its folder, and the earlier run read the file
+        # it picked from that folder (``_apply_members``): the same dataset, so a follow-up continues
+        # that run, keeps its file and reaches its atlas queries.
+        whole = {str(e.get("path") or "").rstrip("/") for att in getattr(req, "_shared_resolved", None) or []
+                 if att.get("whole") for e in att.get("entries") or []}
+        return new != then and not (new in whole and then.startswith(new + "/"))
     return bool(new_primary and prior_ds and Path(new_primary).name != Path(prior_ds).name)
 
 
