@@ -403,6 +403,30 @@ def test_a_continuing_run_is_given_the_plan_document_the_earlier_run_was_approve
         gw_app._prior_work("run0", tmp_path / "nowhere", _state()), from_dataset=True)
 
 
+def test_a_run_continuing_an_atlas_query_is_told_the_query_is_kept(tmp_path):
+    """An atlas follow-up ("the same query, by cell type") has no processed dataset to start from, so
+    the block said this run starts from the original input, and the planner planned submit_query
+    again (staging v0.4.28rc3, run e26591464642). The query stays reachable by its query_id."""
+    (tmp_path / "report").mkdir()
+    (tmp_path / "report" / "plan.yaml").write_text(
+        "plan: 1\nsteps:\n  - id: s1\n    title: Atlas query for RHO\n    tool: submit_query\n"
+        "    settings:\n      genes: RHO\n", encoding="utf-8")
+    block = gw_app._prior_work_block(gw_app._prior_work("run1", tmp_path, _state()), from_dataset=False)
+    assert "starts from the ORIGINAL input" in block
+    assert "atlas queries are kept" in block and "no new submit_query" in block
+    # Also when the plan is too long to be handed to the planner whole.
+    (tmp_path / "report" / "plan.yaml").write_text(
+        "plan: 1\nsteps:\n  - id: s1\n    tool: submit_query\n" + "# note\n" * 2000, encoding="utf-8")
+    prior = gw_app._prior_work("run1", tmp_path, _state())
+    assert prior["plan_yaml"] == "" or len(prior["plan_yaml"]) <= 6000
+    assert "atlas queries are kept" in gw_app._prior_work_block(prior, from_dataset=False)
+    # A run that computed no atlas query is told nothing about one.
+    (tmp_path / "report" / "plan.yaml").write_text(
+        "plan: 1\nsteps:\n  - id: s1\n    title: Clustering\n    tool: run_clustering\n", encoding="utf-8")
+    block = gw_app._prior_work_block(gw_app._prior_work("run1", tmp_path, _state()), from_dataset=False)
+    assert "atlas queries" not in block
+
+
 @pytest.mark.parametrize("value, on", [(None, True), ("1", True), ("", True), ("0", False), ("off", False), ("false", False)])
 def test_the_plan_document_is_on_unless_the_operator_turns_it_off(monkeypatch, value, on):
     if value is None:

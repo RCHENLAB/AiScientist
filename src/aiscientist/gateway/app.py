@@ -10495,7 +10495,17 @@ def _prior_work(run_id: str, art: Path, state: dict) -> dict:
     return {"run_id": run_id, "question": " ".join(str(state.get("question") or "").split())[:400],
             "steps": steps, "dataset": _result_dataset_pointer(art), "plan_yaml": _approved_plan_text(art),
             "session": [e for e in (state.get("session") or []) if isinstance(e, dict)],
-            "bound_primary": str(state.get("bound_primary") or "")}
+            "bound_primary": str(state.get("bound_primary") or ""),
+            "atlas_queries": _planned_atlas_query(art)}
+
+
+def _planned_atlas_query(art: Path) -> bool:
+    """Whether a run's approved plan (``report/plan.yaml``, read whatever its length) computed an
+    atlas query: a run continuing it can plot that query again by its query_id."""
+    try:
+        return "submit_query" in (art / "report" / "plan.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return False
 
 
 def _plan_yaml_on() -> bool:
@@ -10551,6 +10561,13 @@ def _prior_work_block(prior: dict, from_dataset: bool) -> str:
         lines.append("That run's processed dataset is not available here, so this run starts from "
                      "the ORIGINAL input: plan the prerequisites the new request needs, even "
                      "where they repeat a step above.")
+    if prior.get("atlas_queries"):
+        # An atlas query is not a processed dataset: it stays reachable by its query_id, linked on
+        # HPC3 or copied back from the server copy of that run's results (atlas_expression).
+        lines.append("Its atlas queries are kept: a plot or a summary of a query that run computed is "
+                     "planned on that query's query_id (named in its findings above), with no new "
+                     "submit_query. Plan submit_query only for genes or an atlas file those queries do "
+                     "not cover.")
     lines.append("The request below ADDS to that work. Plan only what it asks for, plus what "
                  "those steps cannot run without and the earlier work did not complete.")
     return "\n".join(lines)
