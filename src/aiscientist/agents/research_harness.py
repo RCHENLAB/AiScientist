@@ -106,6 +106,10 @@ _NUDGE = (
 )
 
 
+#: Arguments that page through one result rather than set an analysis (``nondefault_params``).
+PAGING_PARAMS = frozenset({"offset", "cursor", "page", "page_token"})
+
+
 def nondefault_params(parameters: dict[str, Any], args: dict[str, Any]) -> list[dict[str, Any]]:
     """Every argument in ``args`` whose value differs from the parameter schema's declared default.
 
@@ -122,12 +126,16 @@ def nondefault_params(parameters: dict[str, Any], args: dict[str, Any]) -> list[
     * ``selection`` — a column name (``groupby``/``reference``/``stratify_by``). Part of the study
       design, already stated in the plan, and it would fire on every ordinary run — recorded, but
       not raised in the live feed.
+
+    A paging argument (``offset``, ``cursor``, ``page``, ``page_token``) is no decision: it says which
+    part of one result is read next. It is left out (six of the thirteen warnings of a RetiGene run on
+    staging were "verify_genes.offset = 2, 4, 7 …").
     """
     props = (parameters or {}).get("properties") or {}
     out: list[dict[str, Any]] = []
     for name, value in (args or {}).items():
         spec = props.get(name)
-        if not isinstance(spec, dict) or "default" not in spec:
+        if not isinstance(spec, dict) or "default" not in spec or name in PAGING_PARAMS:
             continue
         default = spec["default"]
         numeric = (isinstance(value, (int, float)) and not isinstance(value, bool)

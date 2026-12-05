@@ -24,7 +24,8 @@ from aiscientist.agents import mcp_bridge as bridge
 from aiscientist.agents.research_harness import HarnessContext, HarnessTool, ResearchHarness
 from aiscientist.agents.research_lab import LabConfig, ResearchLab, _PI_SYSTEM, _PLAN_REVIEW_CRITIC_SYSTEM
 from aiscientist.agents.research_lab.tooling import (
-    check_plan_tooling, complete_standard_outputs, later_without, retick_names, retick_tools,
+    check_plan_tooling, complete_standard_outputs, fold_companions, later_without, retick_names, retick_tools,
+    standard_step_turns,
 )
 from tests.test_mcp_bridge import SCHEMA, write_config
 
@@ -121,6 +122,111 @@ def test_steps_placed_next_go_between_the_result_and_the_steps_that_read_it(monk
                          "`submit_curation`: Read a curation's A genes in their papers yourself.")
     assert complete_standard_outputs(agenda, [group], available={"verify_genes"}) == (agenda, [])
     assert complete_standard_outputs(_CURATION, [group], available=set()) == (_CURATION, [])
+
+
+_VERIFY = bridge.StandardOutputs(
+    after="submit_curation", steps=(("verify_genes", "Read the A genes in their papers and record a verdict on each",
+                                     "Read a curation's A genes in their papers yourself. More."),),
+    tools=frozenset({"submit_curation", "get_genes", "evaluate", "verify_genes", "record_verdicts"}), skill="s",
+    at="next", companions=(("verify_genes", "record_verdicts", "Keep your verdicts on a curation's genes. More."),),
+    turns=12)
+# The plan of the staging run 7bec1e519c10 (v0.4.29rc1), shortened: the planner made the verdicts a step of
+# their own, written after the pages had left the turn.
+_STAGING = ["**Curate** — Run `submit_curation` with estimate_only set to false.",
+            "**Verify A genes in their papers** — Read the A genes with `verify_genes`, one page at a time.",
+            "**Record verdicts on A genes** — Keep a verdict for every A gene with `record_verdicts`.",
+            "**Haploinsufficient gene list** — Pull the final table with `get_genes`."]
+
+
+@pytest.fixture
+def retigene_names(monkeypatch):
+    from aiscientist.agents.research_lab import tooling
+    known = tooling._known_tool_names() | {"submit_curation", "get_genes", "evaluate", "verify_genes",
+                                           "record_verdicts", "search_sentences", "retigene_write_report"}
+    monkeypatch.setattr(tooling, "_known_tool_names", lambda: known)
+
+
+def test_a_verdict_step_of_its_own_is_folded_into_the_verify_step(retigene_names):
+    agenda, added = complete_standard_outputs(_STAGING, [_VERIFY], available={"verify_genes", "record_verdicts"})
+    assert added == [] and len(agenda) == 3
+    assert agenda[0] == _STAGING[0] and agenda[2] == _STAGING[3]
+    assert agenda[1] == (_STAGING[1] + " In the same step, run `record_verdicts`: Keep your verdicts on a "
+                         "curation's genes.")
+    assert complete_standard_outputs(agenda, [_VERIFY], available={"verify_genes", "record_verdicts"}) == (
+        agenda, [])
+
+
+def test_an_added_verify_step_records_the_verdicts_too(retigene_names):
+    agenda, added = complete_standard_outputs([_STAGING[0], _STAGING[3]], [_VERIFY],
+                                              available={"verify_genes", "record_verdicts"})
+    assert added == ["verify_genes"] and len(agenda) == 3
+    assert agenda[1] == ("**Read the A genes in their papers and record a verdict on each** — Run `verify_genes` "
+                         "on the result of `submit_curation`: Read a curation's A genes in their papers yourself. "
+                         "In the same step, run `record_verdicts`: Keep your verdicts on a curation's genes.")
+
+
+def test_a_verdict_step_that_also_does_other_work_is_kept(retigene_names):
+    staging = list(_STAGING)
+    staging[2] = "**Record and look further** — `record_verdicts`, then `search_sentences` for the B genes."
+    agenda, folded = fold_companions(staging, _VERIFY)
+    assert folded == ["record_verdicts"] and len(agenda) == 4 and agenda[2] == staging[2]
+    assert agenda[1].endswith("In the same step, run `record_verdicts`: Keep your verdicts on a curation's genes.")
+    together = [_STAGING[0], _STAGING[1] + " Then `record_verdicts`.", _STAGING[3]]
+    assert fold_companions(together, _VERIFY) == (together, [])
+
+
+def test_the_verify_step_gets_the_rows_turns(retigene_names):
+    assert standard_step_turns(_STAGING[1], [_VERIFY]) == 12
+    assert standard_step_turns(_STAGING[2], [_VERIFY]) == 12
+    assert standard_step_turns(_STAGING[3], [_VERIFY]) == 0
+    assert standard_step_turns(_STAGING[1], []) == 0
+
+
+def _three_tools():
+    return _two_tools() + [{"name": "keep", "description": "Keep a verdict on the plot. Checked.",
+                            "inputSchema": copy.deepcopy(SCHEMA)}]
+
+
+def test_a_row_can_run_a_tool_in_an_outputs_step_and_give_that_step_more_turns(tmp_path, monkeypatch):
+    config = write_config(tmp_path, entries=_three_tools(), overrides={
+        "outputs": {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["keep"]}, "turns": 12,
+                    "at": "next"}})
+    monkeypatch.setenv("AISCIENTIST_MCP_CONFIG", str(config))
+    server, = bridge.configured_servers()
+    assert (server.outputs_with, server.outputs_turns) == ((("plot", ("keep",)),), 12)
+    group, = bridge.standard_outputs()
+    assert group.companions == (("tables_plot", "tables_keep", "Keep a verdict on the plot. Checked."),)
+    assert group.turns == 12
+    assert "runs `tables_plot` (with `tables_keep` in the same step) on its result" in bridge.outputs_note(server)
+    plain, = bridge.load_servers(write_config(tmp_path, entries=_three_tools(), overrides={
+        "outputs": {"after": "check", "steps": {"plot": "Plot"}}}))
+    assert (plain.outputs_with, plain.outputs_turns) == ((), 0)
+
+
+def test_the_retigene_row_records_the_verdicts_in_the_verify_step():
+    retigene, = [g for g in _groups() if g.after == "submit_curation"]
+    assert [tool for tool, _, _ in retigene.steps] == ["verify_genes"]
+    assert [(host, tool) for host, tool, _ in retigene.companions] == [("verify_genes", "record_verdicts")]
+    assert retigene.turns == 12 and retigene.at == "next"
+
+
+@pytest.mark.parametrize("outputs", [
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"keep": ["plot"]}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["other"]}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["check"]}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["plot"]}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": []}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["keep", "keep"]}},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": "keep"}},
+    {"after": "check", "steps": {"plot": "Plot"}, "turns": 12},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["keep"]}, "turns": 25},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["keep"]}, "turns": "12"},
+    {"after": "check", "steps": {"plot": "Plot"}, "with": {"plot": ["keep"]}, "turns": True},
+])
+def test_invalid_companions_and_turns_are_refused(tmp_path, outputs):
+    config = write_config(tmp_path, entries=_three_tools(), overrides={"outputs": outputs})
+    with pytest.raises(ValueError):
+        bridge.load_servers(config)
 
 
 @pytest.mark.parametrize("outputs", [
@@ -274,3 +380,12 @@ def test_a_name_two_tools_answer_to_is_not_guessed(monkeypatch):
     fixed, findings = check_plan_tooling(["**DE** — `run_de` in contrast mode."], catalog)
     assert fixed == ["**DE** — `run_de` in contrast mode."]
     assert findings == [{"kind": "unknown_tool", "tool": "run_de", "detail": ""}]
+
+
+def test_the_scientist_gets_the_rows_turns_on_the_verify_step(retigene_names, monkeypatch):
+    monkeypatch.setattr(bridge, "standard_outputs", lambda: (_VERIFY,))
+    lab = SimpleNamespace(scientist=SimpleNamespace(config=SimpleNamespace(max_steps=8)))
+    assert ResearchLab._registry_step_turns(lab, _STAGING[1]) == 4
+    assert ResearchLab._registry_step_turns(lab, _STAGING[3]) == 0
+    monkeypatch.setattr(bridge, "standard_outputs", lambda: (_ for _ in ()).throw(ValueError("bad registry")))
+    assert ResearchLab._registry_step_turns(lab, _STAGING[1]) == 0

@@ -101,6 +101,13 @@ class Server:
     # "next", right after the step that runs ``after``, before any step reads its result (retigene-rag's
     # verify_genes: the agent reads the A genes in their papers before get_genes gives the final grades).
     outputs_at: str = "last"
+    # ``{output tool: (wire names run in the same step)}``: tools whose work belongs to that step and must not
+    # become a step of their own (retigene-rag's record_verdicts: the verdicts are written while the pages
+    # verify_genes showed are still in the step; a step of its own wrote them from a summary, and quotes
+    # copied from memory were refused). ``outputs_turns``: the Scientist's turns for a step that runs one of
+    # these tools (0: the default), for a step that pages through a result and then records on it.
+    outputs_with: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    outputs_turns: int = 0
 
     def planner_name(self, wire_name: str) -> str:
         return self.prefix + (self.aliases or {}).get(wire_name, wire_name)
@@ -126,14 +133,19 @@ def _local_schema(value: Any) -> list[str]:
     return refs
 
 
-def _standard_outputs(value: Any, wire_names: "set[str]",
-                      report: str) -> "tuple[str, tuple[tuple[str, str], ...], str]":
+_MAX_STEP_TURNS = 24
+
+
+def _standard_outputs(value: Any, wire_names: "set[str]", report: str) -> "tuple":
     """A server row's ``outputs``, checked: ``{"after": <tool>, "steps": {<tool>: <step title>}}``, and
-    optionally ``"at": "last" | "next"`` (where the steps go, default "last"). ``("", (), "last")`` when
-    the row declares none."""
+    optionally ``"at": "last" | "next"`` (where the steps go, default "last"), ``"with": {<step tool>:
+    [<tool>, ...]}`` (tools run in that step, never a step of their own) and ``"turns": <n>`` (the
+    Scientist's turns for such a step). ``(after, steps, at, with, turns)``; ``("", (), "last", (), 0)``
+    when the row declares none."""
     if value is None:
-        return "", (), "last"
-    if (not isinstance(value, dict) or not {"after", "steps"} <= set(value) <= {"after", "steps", "at"}
+        return "", (), "last", (), 0
+    if (not isinstance(value, dict) or not {"after", "steps"} <= set(value)
+            or not set(value) <= {"after", "steps", "at", "with", "turns"}
             or value.get("at", "last") not in ("last", "next")):
         raise ValueError("Invalid MCP outputs")
     after, steps = value["after"], value["steps"]
@@ -145,8 +157,20 @@ def _standard_outputs(value: Any, wire_names: "set[str]",
         raise ValueError("Invalid MCP outputs steps")
     if set(steps) - wire_names or after in steps or (report and report in steps):
         raise ValueError("Unknown MCP outputs tool")
+    together = value.get("with", {})
+    if (not isinstance(together, dict) or set(together) - set(steps)
+            or any(not isinstance(names, list) or not names or len(set(names)) != len(names)
+                   or not all(isinstance(n, str) for n in names) for names in together.values())):
+        raise ValueError("Invalid MCP outputs with")
+    joined = [n for names in together.values() for n in names]
+    if (len(set(joined)) != len(joined) or set(joined) - wire_names or after in joined
+            or set(joined) & set(steps) or (report and report in joined)):
+        raise ValueError("Unknown MCP outputs tool")
+    turns = value.get("turns", 0)
+    if type(turns) is not int or not 0 <= turns <= _MAX_STEP_TURNS or (turns and not together):
+        raise ValueError("Invalid MCP outputs turns")
     return (after, tuple((name, " ".join(title.split())) for name, title in steps.items()),
-            value.get("at", "last"))
+            value.get("at", "last"), tuple((host, tuple(names)) for host, names in together.items()), turns)
 
 
 def load_servers(path: Path | None = None) -> tuple[Server, ...]:
@@ -271,11 +295,12 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
                     or any(type(v) is not int or v <= 0 for v in value[:2])
                     or not isinstance(value[2], str) or not re.fullmatch(r"\d{2,3}:[0-5]\d:[0-5]\d", value[2])):
                 raise ValueError("Invalid MCP resource override")
-        after, outputs, at = _standard_outputs(row.get("outputs"), {tool["name"] for tool in entries},
-                                               row.get("report", ""))
+        after, outputs, at, together, turns = _standard_outputs(
+            row.get("outputs"), {tool["name"] for tool in entries}, row.get("report", ""))
         data = {key: value for key, value in row.items() if key not in {"tools_file", "outputs"}}
         data["lookups"] = tuple(lookups)
         data["outputs_after"], data["outputs"], data["outputs_at"] = after, outputs, at
+        data["outputs_with"], data["outputs_turns"] = together, turns
         servers.append(Server(**data, tools=tuple(entries)))
         names.add(row["name"])
         skills.add(row["skill"])
@@ -340,6 +365,9 @@ class StandardOutputs:
     tools: frozenset[str]                       # every planner name of the server but its report tool
     skill: str
     at: str = "last"                            # "last": after the plan's last step on the server; "next"
+    # (output tool, tool run in its step, what that tool does): never a step of its own
+    companions: tuple[tuple[str, str, str], ...] = ()
+    turns: int = 0                              # the Scientist's turns for such a step (0: the default)
 
 
 def standard_outputs() -> tuple[StandardOutputs, ...]:
@@ -355,7 +383,10 @@ def standard_outputs() -> tuple[StandardOutputs, ...]:
                         for name, title in server.outputs),
             tools=frozenset(server.planner_name(tool["name"]) for tool in server.tools
                             if tool["name"] != server.report),
-            skill=server.skill, at=server.outputs_at))
+            skill=server.skill, at=server.outputs_at,
+            companions=tuple((server.planner_name(host), server.planner_name(name), described.get(name, ""))
+                             for host, names in getattr(server, "outputs_with", ()) for name in names),
+            turns=getattr(server, "outputs_turns", 0)))
     return tuple(found)
 
 
@@ -366,11 +397,14 @@ def outputs_note(server: Server) -> str:
     names = [f"`{server.planner_name(name)}`" for name, _ in server.outputs]
     listed = ", ".join(names[:-1]) + f" and {names[-1]}" if len(names) > 1 else names[0]
     after = server.planner_name(server.outputs_after)
+    together = "".join(
+        f" (with {', '.join(f'`{server.planner_name(n)}`' for n in names)} in the same step)"
+        for _, names in getattr(server, "outputs_with", ()))
     if getattr(server, "outputs_at", "last") == "next":
-        return (f" Standard steps: a plan that runs `{after}` runs {listed} on its result right after it, "
-                "each as its own step, before any step that reads that result, unless the user ruled one out.")
+        return (f" Standard steps: a plan that runs `{after}` runs {listed}{together} on its result right after "
+                "it, each as its own step, before any step that reads that result, unless the user ruled one out.")
     return (f" Standard outputs: a plan that runs `{after}` also "
-            f"runs {listed} on its result, each as its own step, unless the user ruled one out.")
+            f"runs {listed}{together} on its result, each as its own step, unless the user ruled one out.")
 
 
 def protected_skill_tools(skill: str) -> list[str]:

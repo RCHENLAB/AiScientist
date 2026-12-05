@@ -126,6 +126,16 @@ def test_a_column_choice_is_recorded_but_not_treated_as_an_invented_number():
     assert entry["kind"] == "selection"
 
 
+def test_a_paging_argument_is_not_a_decision():
+    """verify_genes pages through one result: "offset = 2, 4, 7 …" made six of the thirteen warnings of a
+    RetiGene run on staging, and said nothing a reader could act on."""
+    schema = {"properties": {"offset": {"type": "integer", "default": 0},
+                             "limit": {"type": "integer", "default": 40}}}
+    assert nondefault_params(schema, {"offset": 7}) == []
+    (entry,) = nondefault_params(schema, {"offset": 7, "limit": 10})
+    assert entry["param"] == "limit"
+
+
 def test_a_parameter_with_no_declared_default_says_nothing():
     """Tools that have not adopted the declared table must not produce noise."""
     assert nondefault_params(_QC_SCHEMA, {"path": "/tmp/x.h5ad"}) == []

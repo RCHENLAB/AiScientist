@@ -26,7 +26,7 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | `data-utilities` | `0.0.2` | 2 |
 
 The seven releases are published in `lijinbio/aiscientist-mcp` and paired with
-`lijinbio/aiscientist-skills` `v0.2.14`. The registry records the exact OCI digest,
+`lijinbio/aiscientist-skills` `v0.2.15`. The registry records the exact OCI digest,
 schema checksum and resource policy for every server; version tags alone are
 never executed. A new pin
 requires reviewing the published assets and updating the server registry and the
@@ -63,7 +63,7 @@ shell entry point stays closed. A deployment can set
 | `resources` | Optional mapping from original tool name to `[cpus, mem_gb, time_limit]`. Omitted tools inherit the skill's resources. |
 | `report` | Optional original name of the server's tool that writes the report of its results in a fixed format. When a written report is wanted, the plan's report step for this server's skill calls it, and the gateway renders what it wrote instead of a model-written manuscript. |
 | `lookups` | Optional list of the server's original tool names that only read: no job that writes the server's state, no model call on the user's account. The experts of a design or interpretation meeting may call them, beside `inspect_dataset`, the run's file lookups (`read_text`, `list_dir`, `find_files`, `stat_path`) and the literature tools; a server's other tools are never offered in a meeting. The report tool cannot be one. |
-| `outputs` | Optional standard outputs of the skill: `{"after": <tool>, "steps": {<tool>: <step title>}, "at": "last" \| "next"}`, original names. A plan for a new request that runs `after` gets one step for each listed tool it does not already plan, after the server's other steps and before the report (`at: "next"`: right after the `after` step, before any step that reads its result), unless the user's limit rules it out; the server note tells the planner the same. A later message of a chat, and a plan that only reads an earlier result, get none. The report tool cannot be one. |
+| `outputs` | Optional standard outputs of the skill: `{"after": <tool>, "steps": {<tool>: <step title>}, "at": "last" \| "next", "with": {<step tool>: [<tool>, ...]}, "turns": <n>}`, original names. A plan for a new request that runs `after` gets one step for each listed tool it does not already plan, after the server's other steps and before the report (`at: "next"`: right after the `after` step, before any step that reads its result), unless the user's limit rules it out; the server note tells the planner the same. A tool under `with` runs in that output's step: a step of its own that runs only it is merged into the output's step. `turns` (at most 24, only with `with`) is the Scientist's turns for a step that runs one of these tools. A later message of a chat, and a plan that only reads an earlier result, get none. The report tool cannot be one. |
 
 Each snapshot is a JSON array of `{name, description, inputSchema}` objects.
 Schemas must describe objects and pass JSON Schema Draft 2020-12 validation.
@@ -167,7 +167,7 @@ job's duration; the model can set neither.
 ## retigene-rag
 
 The `retigene` adapter (`agents/retigene.py`) serves the RetiGene gene table lookups and the
-RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.8; the server registers once the installed skills
+RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.9; the server registers once the installed skills
 release holds its skill with the same image digest.
 
 - **Index.** `AISCIENTIST_RETIGENE_INDEX` names the index's HPC3 folder
@@ -202,9 +202,10 @@ release holds its skill with the same image digest.
   (`$AISCIENTIST_TOOL_CACHE/retigene-rag/cache`), so a question asked again reads nothing
   twice.
 - **The agent's reading.** The registry's `outputs` place `verify_genes` (step "Read the A genes in
-  their papers") right after `submit_curation` (`at: "next"`), before `get_genes`. The agent reads
-  every page, records a verdict per A gene with `record_verdicts`, and answers by `final_grade`.
-  The server note names the two tools only when the pinned server has them.
+  their papers and record a verdict on each") right after `submit_curation` (`at: "next"`), before
+  `get_genes`, with `record_verdicts` in the same step and 12 Scientist turns for it. The agent reads
+  every page, records a verdict per A gene while the pages are in front of it, and answers by
+  `final_grade`. The server note names the two tools only when the pinned server has them.
 - **Outputs.** The collector copies a curation's `genes.csv`, `sentences.csv`, `report.md` and
   `verdicts.json` to `artifacts/retigene/<curation_id>/` and names every server path by where
   the run keeps it.
@@ -491,9 +492,8 @@ Slurm job on HPC3. It has the nine tools of 0.0.3 with two differences: the desc
 `submit_query`, and `get_summary` takes `level` as one of `majorclass`, `celltype` and
 `region_class`.
 
-The retigene-rag 0.0.8 snapshot is the same export from its released image. It has fourteen tools:
-the twelve of 0.0.6, `verify_genes` and `record_verdicts`; the descriptions of `get_genes` and
-`evaluate` changed. The
+The retigene-rag 0.0.9 snapshot is the same export from its released image. It has fourteen tools:
+the twelve of 0.0.6, `verify_genes` and `record_verdicts`. The
 cellqc listing is that of 0.0.5, exported from the 0.0.6 image; 0.0.7 changes no tool definition (it
 hands each library's diagnostic plots on under `figures/`).
 

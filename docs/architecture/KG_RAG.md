@@ -44,9 +44,10 @@ Then the agent reads each gene the pipeline graded A in its paper and records a 
    sampled). Two readings; the A becomes B only when both find the claim contested or not stated for the gene.
    Unaffected carriers in a family where other carriers have the disease do not count against it: that is
    incomplete penetrance.
-6. **The agent reads the A genes.** `verify_genes` gives, a page at a time, each A gene's claim in its passage,
-   the ids of its other claim sentences, RetiGene's record, the counter-evidence and the curation's reading.
-   `record_verdicts` keeps one verdict per gene: confirmed, B or N, each resting on a sentence the agent quotes.
+6. **The agent reads the A genes.** `verify_genes` gives, a page at a time, each A gene's claim (the whole
+   sentence) in its passage, the ids of its other claim sentences, RetiGene's record, the counter-evidence and
+   the curation's reading. In the same step, with the pages still in front of it, `record_verdicts` keeps one
+   verdict per gene: confirmed, B or N, each resting on a sentence the agent quotes.
    The server checks the quote verbatim, refuses a verdict that would raise a grade, and takes a verdict only
    on a gene `verify_genes` has shown.
 

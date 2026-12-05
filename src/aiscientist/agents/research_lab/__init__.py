@@ -237,6 +237,7 @@ from .tooling import (  # noqa: F401
     per_library_settings,
     complete_standard_outputs,
     later_without,
+    standard_step_turns,
     plan_tool_contracts,
     retick_names,
     retick_tools,
@@ -5256,6 +5257,17 @@ class ResearchLab:
             emit({"type": "plan_standard_outputs", "added": added})
         return out
 
+    def _registry_step_turns(self, step: str) -> int:
+        """Turns past the Scientist's default that the registry gives ``step`` (an MCP row's ``outputs``
+        ``turns``: retigene-rag's verify step pages through the A genes and records a verdict on each)."""
+        from ..mcp_bridge import standard_outputs
+        try:
+            turns = standard_step_turns(step, standard_outputs())
+        except Exception:  # noqa: BLE001 - an unreadable registry asks for no turns
+            return 0
+        base = getattr(getattr(self.scientist, "config", None), "max_steps", 0) or 0
+        return max(0, turns - base) if turns else 0
+
     def _apply_scope_to(self, agenda: list[str], emit: EventFn) -> "tuple[list[str], list[str]]":
         kept, dropped = self._scope.filter(agenda, _primary_tool)
         if dropped:
@@ -5713,6 +5725,7 @@ class ResearchLab:
         started = getattr(self, "_step_started", None)    # a test may call this on a stand-in
         if started is not None:
             started.setdefault(plan_step if plan_step is not None else step, time.time())
+        extra_steps += self._registry_step_turns(plan_step if plan_step is not None else step)
         # Literature grounding: prefer deep_literature (PaperQA over the lab's indexed corpus on
         # HPC3); fall back to literature_search (Europe PMC) ONLY when the corpus tool isn't wired
         # (dev / no-HPC), so behaviour never regresses where deep_literature can't run.

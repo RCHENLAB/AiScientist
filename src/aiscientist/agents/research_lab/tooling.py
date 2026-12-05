@@ -612,11 +612,48 @@ def retick_tools(steps: "list[str]", names: "Iterable[str]") -> "list[str]":
     return [bare.sub(r"`\1`", step) for step in steps]
 
 
+def _first_sentence(does: str) -> str:
+    return re.split(r"(?<=\.)\s+", " ".join((does or "").split()), maxsplit=1)[0].rstrip(".")
+
+
 def standard_output_step(tool: str, title: str, does: str, after: str) -> str:
     """The plan step for one standard output: its title, the tool, and the first sentence of what
     the tool's own contract says it does."""
-    first = re.split(r"(?<=\.)\s+", " ".join((does or "").split()), maxsplit=1)[0].rstrip(".")
+    first = _first_sentence(does)
     return f"**{title}** — Run `{tool}` on the result of `{after}`" + (f": {first}." if first else ".")
+
+
+def companion_sentence(tool: str, does: str) -> str:
+    """The sentence a standard output's step gets for a tool run in the same step (``StandardOutputs.
+    companions``)."""
+    first = _first_sentence(does)
+    return f"In the same step, run `{tool}`" + (f": {first}." if first else ".")
+
+
+def fold_companions(agenda: "list[str]", group: Any) -> "tuple[list[str], list[str]]":
+    """``(agenda, tools folded)``: each tool a group runs in an output's step (``group.companions``) is
+    run in the first step that runs that output, never in a step of its own. A step that runs only the
+    output and its companions is merged into that step; the output's step gets the companion's
+    sentence when it does not name it yet. retigene-rag's record_verdicts: as a step of its own, the
+    verdicts were written after the pages verify_genes showed had left the turn, and quotes copied from
+    a summary were refused as not verbatim (staging, v0.4.29rc1). Pure: no model call."""
+    steps = list(agenda)
+    folded: list[str] = []
+    for host, tool, does in getattr(group, "companions", ()) or ():
+        joined = {t for h, t, _ in group.companions if h == host}
+        declared = [_declared_tools(step) for step in steps]
+        at = next((i for i, names in enumerate(declared) if host in names), None)
+        if at is None:
+            continue
+        lone = {i for i, names in enumerate(declared)
+                if i != at and tool in names and names - {host} <= joined}
+        if tool not in declared[at]:
+            steps[at] = steps[at].rstrip() + " " + companion_sentence(tool, does)
+        elif not lone:
+            continue
+        steps = [step for i, step in enumerate(steps) if i not in lone]
+        folded.append(tool)
+    return steps, folded
 
 
 def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
@@ -630,8 +667,9 @@ def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
     Scientist can call it and the user's limit allows it (``allows``), placed after the last step
     that runs one of the server's tools, so before the report steps; or, for a group placed "next"
     (``StandardOutputs.at``), right after the first step that runs ``after``, before the steps that
-    read its result. A plan that does not run ``after`` (one that plots an earlier query) is left as
-    it is. Pure: no model call."""
+    read its result. A tool the group runs in an output's step goes into that step
+    (:func:`fold_companions`). A plan that does not run ``after`` (one that plots an earlier query)
+    is left as it is. Pure: no model call."""
     steps = list(agenda)
     usable = set(available)
     added: list[str] = []
@@ -642,16 +680,25 @@ def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
         present = set().union(*declared)
         missing = [(tool, title, does) for tool, title, does in group.steps
                    if tool not in present and tool in usable and allows(tool)]
-        if not missing:
-            continue
-        if getattr(group, "at", "last") == "next":
-            at = next(i for i, names in enumerate(declared) if group.after in names) + 1
-        else:
-            at = max(i for i, names in enumerate(declared) if names & group.tools) + 1
-        steps[at:at] = [standard_output_step(tool, title, does, group.after)
-                        for tool, title, does in missing]
-        added.extend(tool for tool, _, _ in missing)
+        if missing:
+            if getattr(group, "at", "last") == "next":
+                at = next(i for i, names in enumerate(declared) if group.after in names) + 1
+            else:
+                at = max(i for i, names in enumerate(declared) if names & group.tools) + 1
+            steps[at:at] = [standard_output_step(tool, title, does, group.after)
+                            for tool, title, does in missing]
+            added.extend(tool for tool, _, _ in missing)
+        steps, _ = fold_companions(steps, group)
     return steps, added
+
+
+def standard_step_turns(step: str, groups: "Iterable[Any]") -> int:
+    """The Scientist's turns a registry row asks for ``step`` (``StandardOutputs.turns``): the most of any
+    group whose output or companion the step runs; 0 for the default. retigene-rag's verify step pages
+    through 15 A genes (about six pages) and then records a verdict on each, past the default eight."""
+    names = _declared_tools(step)
+    return max((g.turns for g in groups if getattr(g, "turns", 0)
+                and names & {t for pair in g.companions for t in pair[:2]}), default=0)
 
 
 def later_without(later: "list[str]", tools: "Iterable[str]") -> "list[str]":
