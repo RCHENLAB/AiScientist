@@ -52,7 +52,7 @@ result = shown(result)
 cid = result.get("curation_id")
 if isinstance(cid, str) and cid and "/" not in cid and cid not in (".", ".."):
     folder = root / cid
-    for name in ("genes.csv", "sentences.csv", "report.md"):
+    for name in ("genes.csv", "sentences.csv", "report.md", "verdicts.json"):
         source = folder / name
         if source.is_file() and not source.is_symlink():
             target = dest / cid / name
@@ -65,7 +65,7 @@ full = dest / (os.environ["AISCI_MCP_TOOL"] + "-" + os.environ["AISCI_MCP_CALL"]
 full.write_text(json.dumps(result))
 def size():
     return len(json.dumps(result))
-for key in ("rows", "passages", "curations"):
+for key in ("rows", "passages", "curations", "genes"):
     items = result.get(key)
     if isinstance(items, list) and size() > 12000:
         kept, budget = [], 12000 - (size() - len(json.dumps(items)))
@@ -77,6 +77,10 @@ for key in ("rows", "passages", "curations"):
         result[key] = kept
         result[key + "_omitted"] = len(items) - len(kept)
         result["full_result"] = "retigene/" + full.name
+        if key == "genes" and kept and isinstance(result.get("offset"), int) and "next_offset" in result:
+            # A verify_genes page cut short: the next page starts at the first gene left out, so the
+            # agent reads every gene (it pages by next_offset).
+            result["next_offset"] = result["offset"] + len(kept)
 lines = result.get("sentences")
 if isinstance(lines, str) and size() > 12000:
     rows = lines.split("\\n")
@@ -111,20 +115,27 @@ def index_available() -> bool:
 class RetigeneAdapter:
     """retigene-rag's bindings and outputs; transport and tool schemas live in mcp_bridge."""
 
-    def __init__(self, *, planner_name: Callable[[str], str]):
+    def __init__(self, *, planner_name: Callable[[str], str], tools: "set[str] | frozenset[str]" = frozenset()):
         search = " / ".join(planner_name(n) for n in ("search_sentences", "search_passages"))
         tables = ", ".join(planner_name(n) for n in ("get_genes", "get_evidence", "evaluate"))
         lookups = " / ".join(planner_name(n) for n in ("get_gene", "find_genes"))
         # The server's note: stated once in the Scientist's system prompt and once in the planner's
         # tool list whenever one of its tools is offered (research_harness.server_notes), so every
-        # word here is sent on every such turn: keep it this short.
+        # word here is sent on every such turn: keep it this short. The agent's own reading of the A
+        # genes in their papers (verify_genes, record_verdicts) is named only where the pinned server
+        # has it (retigene-rag 0.0.8 on).
+        verify = (f"{planner_name('verify_genes')} every page, then {planner_name('record_verdicts')} "
+                  "(read each A gene's claim in its paper yourself) -> "
+                  if {"verify_genes", "record_verdicts"} <= set(tools) else "")
+        answer = ", answer by final_grade" if verify else ""
         self.description = (
             f" RetiGene's own record of a gene (status, inheritance, phenotypes, diseases, key papers): "
             f"{lookups}, exact, no model call. What the papers say: {search} -> "
             f"{planner_name('read_passage')}; quote each claim's sentence verbatim with PMID and page. "
             f"Every gene the papers report as haploinsufficient: one {planner_name('submit_curation')} "
             "step, estimate_only false unless the user asks for an estimate alone (it caps the cost and "
-            f"returns when the curation ends) -> {tables} -> {planner_name('write_report')} if asked. "
+            f"returns when the curation ends) -> {verify}{tables}{answer} -> {planner_name('write_report')} "
+            "if asked. "
             "The curation reads with this session's own model, on the user's own key or cluster model, "
             "in their usage; tables and report in retigene/<curation_id>/.")
 

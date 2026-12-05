@@ -628,8 +628,10 @@ def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
     ``groups`` are the servers' standard outputs (``mcp_bridge.standard_outputs``). A plan that
     runs a group's ``after`` tool gets one step for each output no step runs yet, when the
     Scientist can call it and the user's limit allows it (``allows``), placed after the last step
-    that runs one of the server's tools, so before the report steps. A plan that does not run
-    ``after`` (one that plots an earlier query) is left as it is. Pure: no model call."""
+    that runs one of the server's tools, so before the report steps; or, for a group placed "next"
+    (``StandardOutputs.at``), right after the first step that runs ``after``, before the steps that
+    read its result. A plan that does not run ``after`` (one that plots an earlier query) is left as
+    it is. Pure: no model call."""
     steps = list(agenda)
     usable = set(available)
     added: list[str] = []
@@ -642,8 +644,10 @@ def complete_standard_outputs(agenda: "list[str]", groups: "Iterable[Any]", *,
                    if tool not in present and tool in usable and allows(tool)]
         if not missing:
             continue
-        anchors = [i for i, names in enumerate(declared) if names & group.tools]
-        at = max(anchors) + 1
+        if getattr(group, "at", "last") == "next":
+            at = next(i for i, names in enumerate(declared) if group.after in names) + 1
+        else:
+            at = max(i for i, names in enumerate(declared) if names & group.tools) + 1
         steps[at:at] = [standard_output_step(tool, title, does, group.after)
                         for tool, title, does in missing]
         added.extend(tool for tool, _, _ in missing)

@@ -459,19 +459,26 @@
     },
     {
       "name": "retigene-rag",
-      "version": "0.0.6",
-      "release_tag": "retigene-rag-v0.0.6",
-      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:350dcd74c19d573de1f5ee7b51c5f80fc57c36b6c47b6d4506f3e93727959f5f",
+      "version": "0.0.8",
+      "release_tag": "retigene-rag-v0.0.8",
+      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:49a03ec576eaccaf11054bfd9b3372cc3a53ca516f0a39198da8753e59899e88",
       "entrypoint": "retigene-rag-mcp",
       "skill": "query-retigene-papers-with-aiscientist-mcp",
       "runs_on": "hpc:literature",
-      "tools_file": "mcp/retigene-rag-0.0.6.tools.json",
-      "tools_sha256": "293c2dd927d3812b0a983e081627e179609d9727a1a35e54f803b5f2237dc90e",
+      "tools_file": "mcp/retigene-rag-0.0.8.tools.json",
+      "tools_sha256": "542534c03fedb42679afbff3291c1378d590149c69792ad4b2a9c3946a8fac52",
       "adapter": "retigene",
       "aliases": {
         "write_report": "retigene_write_report"
       },
       "report": "write_report",
+      "outputs": {
+        "after": "submit_curation",
+        "steps": {
+          "verify_genes": "Read the A genes in their papers"
+        },
+        "at": "next"
+      },
       "lookups": [
         "get_gene",
         "find_genes",
@@ -524,6 +531,16 @@
           "00:30:00"
         ],
         "get_evidence": [
+          2,
+          16,
+          "00:30:00"
+        ],
+        "verify_genes": [
+          2,
+          16,
+          "00:30:00"
+        ],
+        "record_verdicts": [
           2,
           16,
           "00:30:00"

@@ -83,8 +83,49 @@ def test_a_server_row_declares_outputs_by_wire_name_and_the_planner_reads_planne
     assert group.tools == {"tables_check", "tables_plot"} and group.skill == "check-table"
 
 
+def test_a_row_can_place_its_steps_right_after_the_result(tmp_path, monkeypatch):
+    config = write_config(tmp_path, entries=_two_tools(), overrides={
+        "outputs": {"after": "check", "steps": {"plot": "Plot"}, "at": "next"}})
+    monkeypatch.setenv("AISCIENTIST_MCP_CONFIG", str(config))
+    server, = bridge.configured_servers()
+    assert server.outputs_at == "next"
+    group, = bridge.standard_outputs()
+    assert group.at == "next"
+    assert ("a plan that runs `tables_check` runs `tables_plot` on its result right after it, each as its "
+            "own step, before any step that reads that result") in bridge.outputs_note(server)
+    assert bridge.load_servers(write_config(tmp_path, entries=_two_tools(), overrides={
+        "outputs": {"after": "check", "steps": {"plot": "Plot"}}}))[0].outputs_at == "last"
+
+
+_CURATION = ["**Curate** — Run `submit_curation` on the whole corpus.",
+             "**Gene table** — `get_genes` of the curation, A genes first.",
+             "**Score** — `evaluate` against the curator reference.",
+             "**Report** — `retigene_write_report`."]
+
+
+def test_steps_placed_next_go_between_the_result_and_the_steps_that_read_it(monkeypatch):
+    """retigene-rag's verify_genes: the agent reads the A genes in their papers before get_genes gives
+    the grades after its reading."""
+    from aiscientist.agents.research_lab import tooling
+    known = tooling._known_tool_names() | {"submit_curation", "get_genes", "evaluate", "verify_genes",
+                                           "retigene_write_report"}
+    monkeypatch.setattr(tooling, "_known_tool_names", lambda: known)
+    group = bridge.StandardOutputs(
+        after="submit_curation", steps=(("verify_genes", "Read the A genes in their papers",
+                                         "Read a curation's A genes in their papers yourself. More."),),
+        tools=frozenset({"submit_curation", "get_genes", "evaluate", "verify_genes"}), skill="s", at="next")
+    agenda, added = complete_standard_outputs(_CURATION, [group], available={"verify_genes"})
+    assert added == ["verify_genes"] and len(agenda) == 5
+    assert agenda[0] == _CURATION[0] and agenda[2:] == _CURATION[1:]
+    assert agenda[1] == ("**Read the A genes in their papers** — Run `verify_genes` on the result of "
+                         "`submit_curation`: Read a curation's A genes in their papers yourself.")
+    assert complete_standard_outputs(agenda, [group], available={"verify_genes"}) == (agenda, [])
+    assert complete_standard_outputs(_CURATION, [group], available=set()) == (_CURATION, [])
+
+
 @pytest.mark.parametrize("outputs", [
     [], "check", {"after": "check"}, {"after": "check", "steps": {"plot": "x"}, "extra": 1},
+    {"after": "check", "steps": {"plot": "Plot"}, "at": "first"},
     {"after": "other", "steps": {"plot": "Plot"}}, {"after": "check", "steps": {}},
     {"after": "check", "steps": {"other": "Plot"}}, {"after": "check", "steps": {"check": "Again"}},
     {"after": "check", "steps": {"plot": ""}}, {"after": "check", "steps": {"plot": "x" * 81}},

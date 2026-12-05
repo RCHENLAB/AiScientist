@@ -239,7 +239,7 @@ def test_adapter_clamps_and_refusals(monkeypatch):
     assert table.arguments["limit"] == retigene.MAX_TABLE_ROWS and table.read_only == (INDEX,)
     assert table.around is None and "RETIGENE_PROVIDER" not in table.setup      # a lookup calls no model
     assert a.prepare({"gene": "PRPF31"}, executor, tool="get_gene").arguments == {"gene": "PRPF31"}
-    assert "get_gene / find_genes" in a.description
+    assert "get_gene / find_genes" in a.description and "verify_genes" not in a.description
     with pytest.raises(ValueError, match="bundled curator reference"):
         a.prepare({"curation_id": "c", "reference": "/etc/passwd"}, executor, tool="evaluate")
     with pytest.raises(ValueError, match="cannot answer the curation"):
@@ -247,6 +247,18 @@ def test_adapter_clamps_and_refusals(monkeypatch):
     monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", "relative/retigene")
     with pytest.raises(ValueError, match="not set up"):
         a.prepare({"terms": ["x"]}, executor, tool="search_sentences")
+
+
+def test_the_note_names_the_agents_own_reading_only_where_the_server_has_it():
+    """retigene-rag 0.0.8: after the curation the agent reads each A gene's claim in its paper
+    (verify_genes) and records its verdicts (record_verdicts); get_genes then gives final_grade."""
+    names = {"submit_curation", "get_genes", "verify_genes", "record_verdicts"}
+    note = retigene.RetigeneAdapter(planner_name=lambda n: n, tools=names).description
+    assert ("returns when the curation ends) -> verify_genes every page, then record_verdicts (read each A "
+            "gene's claim in its paper yourself) -> get_genes, get_evidence, evaluate, answer by final_grade "
+            "-> write_report if asked.") in note
+    older = retigene.RetigeneAdapter(planner_name=lambda n: n, tools=names - {"record_verdicts"}).description
+    assert "verify_genes" not in older and "final_grade" not in older
 
 
 def run_collector(tmp_path, monkeypatch, capsys, result, tool="submit_curation", call="0123456789"):
@@ -279,6 +291,9 @@ def test_collector_names_no_server_path_and_copies_the_tables(tmp_path, monkeypa
     assert shown["note"] == "index the RetiGene index; cache the reply cache"
     copied = sorted(p.name for p in (tmp_path / "artifacts" / "retigene" / cid).iterdir())
     assert copied == ["genes.csv", "report.md", "sentences.csv"]  # deliverables only, not the request
+    (folder / "verdicts.json").write_text("{}")  # the agent's own reading (retigene-rag 0.0.8)
+    run_collector(tmp_path, monkeypatch, capsys, result, tool="record_verdicts")
+    assert (tmp_path / "artifacts" / "retigene" / cid / "verdicts.json").read_text() == "{}"
     assert json.loads((tmp_path / "artifacts" / "retigene" / "submit_curation-0123456789.json").read_text()) == shown
 
 
@@ -315,6 +330,19 @@ def test_collector_bounds_long_results_and_keeps_them_whole(tmp_path, monkeypatc
                                   tool="search_sentences")
     assert len(out) < 14000 and shown["sentences_omitted"] > 0
     assert shown["sentences"].count("\n") + 1 + shown["sentences_omitted"] == 120
+
+
+def test_a_verify_page_cut_short_still_leads_the_agent_to_every_gene(tmp_path, monkeypatch, capsys):
+    """retigene-rag 0.0.8's verify_genes pages by next_offset: a page cut to the bridge's bound must point
+    the next call at the first gene it left out, or the agent never reads those genes."""
+    genes = [{"gene": f"G{i}", "claims": "x" * 3000} for i in range(5)]
+    page = {"curation_id": "haploinsufficiency-0123456789ab", "total": 12, "offset": 4, "next_offset": 9,
+            "genes": genes}
+    _, out, shown = run_collector(tmp_path, monkeypatch, capsys, page, tool="verify_genes")
+    assert len(out) < 14000 and 0 < len(shown["genes"]) < 5
+    assert shown["next_offset"] == 4 + len(shown["genes"]) and shown["genes_omitted"] == 5 - len(shown["genes"])
+    _, _, whole = run_collector(tmp_path, monkeypatch, capsys, page | {"genes": genes[:2]}, tool="verify_genes")
+    assert whole["next_offset"] == 9 and "genes_omitted" not in whole
 
 
 # --- the bridge ---------------------------------------------------------------------------------------

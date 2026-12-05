@@ -104,9 +104,67 @@ def test_more_experts_than_findings_still_assigns_everyone_a_role():
 def test_the_meeting_toolset_cannot_mutate_the_run():
     """A whitelist, not a blacklist. The analysis catalog is full of tools that rewrite the
     checkpoint chain, and a meeting must never be able to reach one."""
-    assert _MEETING_TOOLS == {"inspect_dataset", "literature_search", "deep_literature", "search_corpus"}
-    for banned in ("run_de", "run_code", "run_scanpy_qc", "run_clustering", "annotate_variants"):
+    assert _MEETING_TOOLS == {"inspect_dataset", "literature_search", "deep_literature", "search_corpus",
+                              "list_dir", "stat_path", "find_files", "read_text"}
+    for banned in ("run_de", "run_code", "run_scanpy_qc", "run_clustering", "annotate_variants",
+                   "run_shell", "fetch_url", "install_package", "request_environment"):
         assert banned not in _MEETING_TOOLS
+
+
+def test_the_meeting_file_lookups_are_the_shells_read_only_ones():
+    """The names must be the Scientist's real lookups, or the whitelist matches nothing."""
+    from aiscientist.agents.research_lab import _MEETING_FILE_TOOLS
+    from aiscientist.hpc.shell import LOOKUP_TOOLS, SHELL_TOOLS
+
+    assert _MEETING_FILE_TOOLS <= set(LOOKUP_TOOLS)
+    assert not (_MEETING_TOOLS & (set(SHELL_TOOLS) - set(LOOKUP_TOOLS)))
+
+
+def test_an_expert_reads_a_result_file_of_the_run(tmp_path):
+    """Each expert is handed its findings' "evidence on disk" paths, relative to the run's artifacts,
+    and told to read them. ``inspect_dataset`` reads attached datasets only, so in staging run
+    c25f4458a840 every expert's look-up was refused and the meeting discussed results nobody opened.
+    The expert now has the Scientist's own ``read_text``, bound to the same run."""
+    import json
+
+    from test_hpc_shell import _local_bound_shell
+
+    from aiscientist.agents.research_harness import HarnessTool
+    from aiscientist.hpc.shell import hpc_shell_catalog
+
+    shell = _local_bound_shell(tmp_path)
+    relative = "mcp/scrna-analysis/a1/run_de/tables/de_by_cell_type.csv"
+    table = tmp_path / "run artifacts" / relative
+    table.parent.mkdir(parents=True)
+    table.write_text("group,gene,log2fc,pval_adj\nRod,Ddx41,-2.1,1e-30\n")
+
+    def stub(name):
+        return HarnessTool(name, f"{name} desc", {"type": "object", "properties": {}},
+                           lambda a, c, _n=name: {"status": "ok", "tool": _n})
+
+    offered: list[set[str]] = []
+
+    def chat_fn(messages, tools, **_k):
+        offered.append({t["function"]["name"] for t in tools})
+        read = [m for m in messages if m.get("role") == "tool"]
+        if not read:
+            return {"tool_calls": [{"id": "1", "type": "function", "function": {
+                "name": "read_text", "arguments": json.dumps({"path": relative})}}]}
+        return {"content": "My table: " + json.loads(read[-1]["content"])["text"].splitlines()[1]}
+
+    class _Sci:
+        catalog = [stub("inspect_dataset"), stub("run_de"), *hpc_shell_catalog(shell)]
+        _chat_fn = staticmethod(chat_fn)
+
+        def add_tools(self, *_a, **_k):
+            return None
+
+    out = _lab_with(tmp_path, _Sci())._expert_turns(
+        [[{"role": "system", "content": "s"}, {"role": "user", "content": f"evidence on disk: {relative}"}]],
+        lambda _e: None)
+
+    assert out == ["My table: Rod,Ddx41,-2.1,1e-30"]
+    assert offered[0] - {"finish"} == {"inspect_dataset", "list_dir", "stat_path", "find_files", "read_text"}
 
 
 def test_experts_fall_back_to_plain_completions_without_tools(tmp_path):

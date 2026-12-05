@@ -316,7 +316,7 @@
   },
   {
     "name": "get_genes",
-    "description": "The gene table of a curation, A first, then B, then N and unresolved: gene, grade, phenotype kind and\nphenotype, confidence, the quoted sentence with its PMID, page and sentence id, papers and sentences read,\nand what the rules changed (code_adjusted). full=true adds the reason, the counts of claims and the paper's\ncitation. `grades`: comma-separated grades to return (default A,B). With a gene table, each row has\n`retigene` (the gene's status and inheritance there, or 'not listed'), and an A or B row has `table_note`\nwhen that record does not fit a haploinsufficiency claim: AR only, or discarded. The grade is unchanged.",
+    "description": "The gene table of a curation, its final A genes first, then B, then N and unresolved: gene, final_grade\n(the grade after your record_verdicts: answer by it), grade (the curation's), verified (your verdict:\nconfirmed, downgrade_B or downgrade_N; 'unverified' for an A gene you have not read with verify_genes),\nphenotype kind and phenotype, confidence, the quoted sentence with its PMID, page and sentence id, papers\nand sentences read, what the rules changed (code_adjusted) and, for a gene the review graded A, the\ncuration's own reading of its claim in its paper (source_check). full=true adds the reason, the counts of\nclaims and the paper's citation. `grades`: comma-separated curation grades to return (default A,B). With a\ngene table, each row has `retigene` (the gene's status and inheritance there, or 'not listed'), and an A or\nB row has `table_note` when that record does not fit a haploinsufficiency claim (AR only, or discarded):\nthe curation grades such a gene B, never A.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -389,8 +389,68 @@
     }
   },
   {
+    "name": "verify_genes",
+    "description": "Read a completed curation's A genes in their papers yourself, a page at a time (call again with\noffset=next_offset until it is null). Per gene: the sentence its grade rests on inside its passage (the\nsentences around it in its paper; the claim is marked), the ids of its other claim sentences (other_claims:\nread_passage opens them), RetiGene's record of the gene (status,\ninheritance per phenotype, named diseases, and the conflict when it lists the gene as recessive only or\ndiscarded), the corpus' counter-evidence (how many sentences state the gene's inheritance as recessive or\ndominant, naming the gene or in papers whose title names it, with examples), and the curation's own reading\n(curation_reading). `how` (on the first page) says what to decide; then call record_verdicts with every\ngene. `grades`: the curation grades to read (default A; A,B also\nreads the B genes); `genes`: comma-separated symbols, to read only those.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "curation_id": {
+          "title": "Curation Id",
+          "type": "string"
+        },
+        "grades": {
+          "default": "A",
+          "title": "Grades",
+          "type": "string"
+        },
+        "genes": {
+          "default": "",
+          "title": "Genes",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "title": "Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "curation_id"
+      ],
+      "title": "verify_genesArguments"
+    }
+  },
+  {
+    "name": "record_verdicts",
+    "description": "Keep your verdicts on a curation's genes after reading them with verify_genes: one item per gene,\n{gene, verdict, sentence_id, quote, reason}. verdict: 'confirmed' (the grade stands), 'downgrade_B' or\n'downgrade_N' (never a raise). sentence_id: the corpus sentence your verdict rests on (an id verify_genes,\nsearch_sentences or read_passage gave); quote: that sentence's words, copied verbatim (checked); reason:\none sentence. Only a gene verify_genes has shown you takes a verdict. A refused item comes back with why;\nsend it again corrected. A later verdict on a gene replaces the earlier one. Returns the final grades: confirmed_A, unverified_A and the genes taken down.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "curation_id": {
+          "title": "Curation Id",
+          "type": "string"
+        },
+        "verdicts": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "Verdicts",
+          "type": "array"
+        }
+      },
+      "required": [
+        "curation_id",
+        "verdicts"
+      ],
+      "title": "record_verdictsArguments"
+    }
+  },
+  {
     "name": "evaluate",
-    "description": "Score a curation against a graded reference (default: the curator review of 2026-11-04, confirmed by Dr.\nChen: 15 A, of them 10 ocular and 5 syndromic, 7 B, 2 N). Returns A recall (all, ocular, syndromic), the B\ngenes listed apart (B or not listed, never A), the N genes listed, the A genes outside the reference, the\npass flags, and the curation's time, calls, tokens and cost.",
+    "description": "Score a curation against a graded reference (default: the curator review of 2026-11-04, confirmed by Dr.\nChen: 15 A, of them 10 ocular and 5 syndromic, 7 B, 2 N). Returns A recall (all, ocular, syndromic), the B\ngenes listed apart (B or not listed, never A), the N genes listed, the A genes outside the reference, the\npass flags, and the curation's time, calls, tokens and cost; after record_verdicts, the same score of the\nfinal grades (after_verdicts).",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -109,7 +109,9 @@ decides, `request_router.corpus_ask`), or a haploinsufficient-gene list question
 ("What are haploinsufficient genes?", in a chat with no data and no analysis: its plan card says it
 reads the RetiGene papers and that "search PubMed" asks the public literature), gets a RetiGene
 curation plan instead. For a property other than haploinsufficiency the session's model writes a task
-spec, which the plan lists and a note revises.
+spec, which the plan lists and a note revises. On a session offered the `retigene-rag` server, the
+haploinsufficiency list goes to its curation instead: its tools, its pipeline and what it does not
+check are in [KG_RAG.md](KG_RAG.md).
 The plan describes the curation and its pilot/cost limits. Native `extract_haploinsufficient_genes`
 uses the selected session model through its guarded binding; it does not provision a separate GPU
 or substitute another model. A verified cached scan of the same corpus/spec/model can be reused.
@@ -162,7 +164,7 @@ flowchart TB
 | `src/aiscientist/metadata/` | Croissant 1.1 metadata of datasets and results: built from what was measured plus the owner's review, validated (mlcroissant when installed), never hand-written. The gateway keeps it in the account database and serves it through the API and the MCP server at `/mcp` ([guideline](../development/metadata.md)) |
 | `src/aiscientist/hpc/shell.py` | The HPC3 shell session and its eight model tools (platform tools, like `run_code`) |
 | `src/aiscientist/tools/` | Platform contracts (`sdk.py`), discovery (`catalog.py`), public utilities (`api.py`) and bounded worker operations; scientific algorithms and server entry points belong to aiscientist-mcp; scientific references are packaged or operator-mounted there, while platform configuration remains in the app |
-| `preset_pipelines/` | Plain files: end-to-end protocols the PI picks. Skills are installed outside git from the repository/release in `configs/skills_registry.json` (currently `lijinbio/aiscientist-skills` v0.2.13); native instruction-only skills and adaptable CodeAct templates have separate roles |
+| `preset_pipelines/` | Plain files: end-to-end protocols the PI picks. Skills are installed outside git from the repository/release in `configs/skills_registry.json` (currently `lijinbio/aiscientist-skills` v0.2.14); native instruction-only skills and adaptable CodeAct templates have separate roles |
 | `frontend/console/` | The web UI |
 
 Two files are large enough to deserve a warning: `gateway/app.py` and

@@ -19,8 +19,10 @@ from aiscientist.agents.research_harness import HarnessContext, ResearchHarness,
 from aiscientist.agents.research_lab.tooling import _planner_tools_block
 
 ROOT = Path(__file__).resolve().parents[1]
-TURN_BUDGET = 95_000         # characters of tool definitions sent with one Scientist turn
-PLANNER_BUDGET = 40_000      # characters of the planner's tool list (102,156 before #155)
+TURN_BUDGET = 96_000         # characters of tool definitions sent with one Scientist turn
+PLANNER_BUDGET = 42_000      # characters of the planner's tool list (102,156 before #155)
+# Raised from 95,000 and 40,000 for retigene-rag 0.0.8's verify_genes and record_verdicts (about 1,800
+# characters of definitions): the planner's list is 41,119, a turn with model-written code on 95,309.
 ENTRIES = [(server.name, entry) for server in configured_servers() for entry in server.tools]
 
 

@@ -387,11 +387,19 @@ _DESCRIBE_CONFIDENCE = 0.6
 
 # Tools a MEETING expert may call. A whitelist, never a blacklist: a meeting must not be able to
 # mutate the run's state, and the analysis catalog is full of tools that rewrite the checkpoint
-# chain. These only READ — the data file, and the published literature — which is exactly what lets
-# one expert hold evidence the others do not. An MCP server's own read-only tools join them through
-# its registry entry's ``lookups`` (``mcp_bridge.meeting_lookups``): retigene-rag's gene table and
-# paper searches, never its curation, which spends the user's model.
-_MEETING_TOOLS = frozenset({"inspect_dataset", "literature_search", "deep_literature", "search_corpus"})
+# chain. These only READ — the attached data, the run's own result files, and the published
+# literature — which is exactly what lets one expert hold evidence the others do not. An MCP
+# server's own read-only tools join them through its registry entry's ``lookups``
+# (``mcp_bridge.meeting_lookups``): retigene-rag's gene table and paper searches, never its
+# curation, which spends the user's model.
+# The file lookups are the Scientist's own (hpc/shell.py): each expert is handed its findings'
+# "evidence on disk" paths and told to read them, and ``inspect_dataset`` reads attached datasets
+# only, so without these an interpretation meeting could not open one result file (staging run
+# c25f4458a840: every expert's look-up was refused, and the Critic scored the meeting 0.30-0.35).
+# Not ``run_shell``, ``disk_usage`` or ``find_software``: a meeting reads results, nothing else.
+_MEETING_FILE_TOOLS = frozenset({"list_dir", "stat_path", "find_files", "read_text"})
+_MEETING_TOOLS = frozenset({"inspect_dataset", "literature_search", "deep_literature",
+                            "search_corpus"}) | _MEETING_FILE_TOOLS
 
 
 def _meeting_tool(tool: Any, lookups: "frozenset[tuple[str, str]]") -> bool:
@@ -3107,7 +3115,8 @@ class ResearchLab:
         """One turn per expert, concurrently — with READ-ONLY tools when they are available.
 
         A meeting expert used to be able only to talk: it received a digest of a finding and had no
-        way to check it. Giving it ``inspect_dataset`` / ``literature_search`` / ``deep_literature``
+        way to check it. Giving it ``inspect_dataset``, the run's file lookups (``read_text``,
+        ``list_dir``, ``find_files``, ``stat_path``), ``literature_search`` / ``deep_literature``
         and the MCP servers' declared lookups, such as retigene-rag's gene table and paper searches
         (a whitelist — see ``_MEETING_TOOLS`` and ``_meeting_tool``; nothing that writes), turns a
         persona into something that can go and LOOK, which is the second half of making the

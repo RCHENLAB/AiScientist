@@ -97,6 +97,10 @@ class Server:
     # 2026-11-30: the Atlas plan for "show LRAT across cell types" had the dot plot only).
     outputs_after: str = ""
     outputs: tuple[tuple[str, str], ...] = ()
+    # Where those steps go: "last", after the plan's last step on the server (the Atlas figures), or
+    # "next", right after the step that runs ``after``, before any step reads its result (retigene-rag's
+    # verify_genes: the agent reads the A genes in their papers before get_genes gives the final grades).
+    outputs_at: str = "last"
 
     def planner_name(self, wire_name: str) -> str:
         return self.prefix + (self.aliases or {}).get(wire_name, wire_name)
@@ -123,12 +127,14 @@ def _local_schema(value: Any) -> list[str]:
 
 
 def _standard_outputs(value: Any, wire_names: "set[str]",
-                      report: str) -> "tuple[str, tuple[tuple[str, str], ...]]":
-    """A server row's ``outputs``, checked: ``{"after": <tool>, "steps": {<tool>: <step title>}}``.
-    ``("", ())`` when the row declares none."""
+                      report: str) -> "tuple[str, tuple[tuple[str, str], ...], str]":
+    """A server row's ``outputs``, checked: ``{"after": <tool>, "steps": {<tool>: <step title>}}``, and
+    optionally ``"at": "last" | "next"`` (where the steps go, default "last"). ``("", (), "last")`` when
+    the row declares none."""
     if value is None:
-        return "", ()
-    if not isinstance(value, dict) or set(value) != {"after", "steps"}:
+        return "", (), "last"
+    if (not isinstance(value, dict) or not {"after", "steps"} <= set(value) <= {"after", "steps", "at"}
+            or value.get("at", "last") not in ("last", "next")):
         raise ValueError("Invalid MCP outputs")
     after, steps = value["after"], value["steps"]
     if not isinstance(after, str) or after not in wire_names:
@@ -139,7 +145,8 @@ def _standard_outputs(value: Any, wire_names: "set[str]",
         raise ValueError("Invalid MCP outputs steps")
     if set(steps) - wire_names or after in steps or (report and report in steps):
         raise ValueError("Unknown MCP outputs tool")
-    return after, tuple((name, " ".join(title.split())) for name, title in steps.items())
+    return (after, tuple((name, " ".join(title.split())) for name, title in steps.items()),
+            value.get("at", "last"))
 
 
 def load_servers(path: Path | None = None) -> tuple[Server, ...]:
@@ -264,11 +271,11 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
                     or any(type(v) is not int or v <= 0 for v in value[:2])
                     or not isinstance(value[2], str) or not re.fullmatch(r"\d{2,3}:[0-5]\d:[0-5]\d", value[2])):
                 raise ValueError("Invalid MCP resource override")
-        after, outputs = _standard_outputs(row.get("outputs"), {tool["name"] for tool in entries},
-                                           row.get("report", ""))
+        after, outputs, at = _standard_outputs(row.get("outputs"), {tool["name"] for tool in entries},
+                                               row.get("report", ""))
         data = {key: value for key, value in row.items() if key not in {"tools_file", "outputs"}}
         data["lookups"] = tuple(lookups)
-        data["outputs_after"], data["outputs"] = after, outputs
+        data["outputs_after"], data["outputs"], data["outputs_at"] = after, outputs, at
         servers.append(Server(**data, tools=tuple(entries)))
         names.add(row["name"])
         skills.add(row["skill"])
@@ -332,6 +339,7 @@ class StandardOutputs:
     steps: tuple[tuple[str, str, str], ...]    # (planner name, step title, what the tool does)
     tools: frozenset[str]                       # every planner name of the server but its report tool
     skill: str
+    at: str = "last"                            # "last": after the plan's last step on the server; "next"
 
 
 def standard_outputs() -> tuple[StandardOutputs, ...]:
@@ -347,7 +355,7 @@ def standard_outputs() -> tuple[StandardOutputs, ...]:
                         for name, title in server.outputs),
             tools=frozenset(server.planner_name(tool["name"]) for tool in server.tools
                             if tool["name"] != server.report),
-            skill=server.skill))
+            skill=server.skill, at=server.outputs_at))
     return tuple(found)
 
 
@@ -357,7 +365,11 @@ def outputs_note(server: Server) -> str:
         return ""
     names = [f"`{server.planner_name(name)}`" for name, _ in server.outputs]
     listed = ", ".join(names[:-1]) + f" and {names[-1]}" if len(names) > 1 else names[0]
-    return (f" Standard outputs: a plan that runs `{server.planner_name(server.outputs_after)}` also "
+    after = server.planner_name(server.outputs_after)
+    if getattr(server, "outputs_at", "last") == "next":
+        return (f" Standard steps: a plan that runs `{after}` runs {listed} on its result right after it, "
+                "each as its own step, before any step that reads that result, unless the user ruled one out.")
+    return (f" Standard outputs: a plan that runs `{after}` also "
             f"runs {listed} on its result, each as its own step, unless the user ruled one out.")
 
 
@@ -422,7 +434,8 @@ def build_mcp_tools(executor: Any, environment_tool: Any, *, existing_names=(),
             from .retigene import RetigeneAdapter, index_available
             if not index_available():
                 continue
-            adapter = RetigeneAdapter(planner_name=server.planner_name)
+            adapter = RetigeneAdapter(planner_name=server.planner_name,
+                                      tools=frozenset(tool["name"] for tool in server.tools))
         elif server.adapter == "analysis":
             from .mcp_analysis import AnalysisAdapter
             adapter = AnalysisAdapter(server)
