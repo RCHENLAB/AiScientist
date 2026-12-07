@@ -46,10 +46,12 @@ Then the agent reads each gene the pipeline graded A in its paper and records a 
    incomplete penetrance.
 6. **The agent reads the A genes.** `verify_genes` gives, a page at a time, each A gene's claim (the whole
    sentence) in its passage, the ids of its other claim sentences, RetiGene's record, the counter-evidence and
-   the curation's reading. In the same step, with the pages still in front of it, `record_verdicts` keeps one
-   verdict per gene: confirmed, B or N, each resting on a sentence the agent quotes.
+   the curation's reading. In the same step, after the last page and with the pages still in front of it, one
+   `record_verdicts` keeps a verdict per gene: confirmed, B or N, each resting on a sentence the agent quotes.
    The server checks the quote verbatim, refuses a verdict that would raise a grade, and takes a verdict only
-   on a gene `verify_genes` has shown.
+   on a gene `verify_genes` has shown. A gene that already has a verdict is listed as one line, so a step done
+   again reads only the genes it has not judged. These calls read the corpus through a look-up the server keeps
+   in the user's tool cache (built with the curation), not by loading it: a few seconds each.
 
 `get_genes` returns the table with the grade after the agent's reading (`final_grade`); an A gene the agent did
 not read is marked `unverified`. A curation with the same terms, rules, models, index and gene table is kept

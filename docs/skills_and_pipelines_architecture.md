@@ -233,12 +233,12 @@ the reason logged, and the skill still loads as guidance.
 
 ### The pinned registry release
 
-`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.15`,
+`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.16`,
 the published migration release paired with the seven analysis MCP image pins.
 A branch name such as `main`
 is refused. The config also lists the tiers to load (`core`, `verified` and `community`)
 and the releases root. Community remains enabled using the existing tier mechanism:
-`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.15 and is not promoted
+`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.16 and is not promoted
 locally. Each key has an `AISCIENTIST_SKILLS_REGISTRY_<KEY>` override.
 Updating skills means changing the tag and installing the release.
 
@@ -260,8 +260,8 @@ The folder is outside git (`.gitignore`), and an app release never ships or dele
 server `deploy/deploy_skills.sh` installs it; a development checkout that needs skills downloads it:
 
 ```bash
-gh release download v0.2.15 -R lijinbio/aiscientist-skills -D skills/releases/0.2.15
-(cd skills/releases/0.2.15 && sha256sum -c SHA256SUMS)   # leave the zip packed
+gh release download v0.2.16 -R lijinbio/aiscientist-skills -D skills/releases/0.2.16
+(cd skills/releases/0.2.16 && sha256sum -c SHA256SUMS)   # leave the zip packed
 ```
 
 The loader checks `SHA256SUMS` against `catalog.json`, the bundle or every skill zip, and every
@@ -443,8 +443,8 @@ cannot run.
 
 ## Atlas expression MCP bridge
 
-The v0.2.15 bundle SHA-256 is
-`19fec382af18791d5d7bb6ca3db3dc3b95c05267ccd8e51ac48cb45604328caf`.
+The v0.2.16 bundle SHA-256 is
+`10e27682b6d1a532a60f630291aff622ace0adcfceaedb6d8eff0994aaf54a6a`.
 Install the three release assets and verify `SHA256SUMS` as above. The loader
 continues to verify the entire release before exposing skills; no analysis code
 or unverified copy of the skill is bundled into AiScientist.

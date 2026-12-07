@@ -459,14 +459,14 @@
     },
     {
       "name": "retigene-rag",
-      "version": "0.0.9",
-      "release_tag": "retigene-rag-v0.0.9",
-      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:04043709b363be4bd36647ef752f7943bff80f995f4b63aa12e41ccebf6385ae",
+      "version": "0.0.10",
+      "release_tag": "retigene-rag-v0.0.10",
+      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:f0d8fa552f66c7bf2802bea3da8e8b8743ae540f8fad0a25c748ec86ab86b909",
       "entrypoint": "retigene-rag-mcp",
       "skill": "query-retigene-papers-with-aiscientist-mcp",
       "runs_on": "hpc:literature",
-      "tools_file": "mcp/retigene-rag-0.0.9.tools.json",
-      "tools_sha256": "372817566eb5ba285925a17950a477311d706c5baa4733c35755fd3af6e689cb",
+      "tools_file": "mcp/retigene-rag-0.0.10.tools.json",
+      "tools_sha256": "4eed4662cd445b0ece55783ef209749fcf680e13c107ec05da372041da5fca03",
       "adapter": "retigene",
       "aliases": {
         "write_report": "retigene_write_report"
@@ -482,7 +482,7 @@
             "record_verdicts"
           ]
         },
-        "turns": 12,
+        "turns": 18,
         "at": "next"
       },
       "lookups": [

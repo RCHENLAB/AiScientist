@@ -207,7 +207,7 @@ def test_the_retigene_row_records_the_verdicts_in_the_verify_step():
     retigene, = [g for g in _groups() if g.after == "submit_curation"]
     assert [tool for tool, _, _ in retigene.steps] == ["verify_genes"]
     assert [(host, tool) for host, tool, _ in retigene.companions] == [("verify_genes", "record_verdicts")]
-    assert retigene.turns == 12 and retigene.at == "next"
+    assert retigene.turns == 18 and retigene.at == "next"
 
 
 @pytest.mark.parametrize("outputs", [
