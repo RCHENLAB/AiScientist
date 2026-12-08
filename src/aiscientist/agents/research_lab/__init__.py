@@ -63,6 +63,7 @@ from ..plan_doc import (
     call_settings,
     check_adherence,
     check_plan,
+    chosen_settings,
     parse_plan_ops,
     parse_plan_yaml,
     provider_changed,
@@ -239,6 +240,7 @@ from .tooling import (  # noqa: F401
     later_without,
     standard_step_turns,
     plan_tool_contracts,
+    quote_tool_names,
     retick_names,
     retick_tools,
 )
@@ -292,6 +294,7 @@ from .step_kinds import (  # noqa: F401
     _is_fixed_report_step,
     _is_report_busywork,
     _is_report_step,
+    _is_unnamed_report_step,
     fixed_report_step,
     _literature_step_wanted,
     _literature_wish,
@@ -676,6 +679,9 @@ class ResearchLab:
         self._step_asks_unanswered = False
         # The steps the user skipped at a failed step's decision point (``LabResult.skipped_steps``).
         self._skipped_steps: list[str] = []
+        # Approved settings the researcher changed by choosing an alternative at a failed step's
+        # decision point: {plan step id: {setting: chosen value}} (``_decide_settings``).
+        self._decided_settings: "dict[str, dict[str, Any]]" = {}
         # Plan steps held as not available while model-written code is off (code_gate.py).
         self._unavailable: "list[Any]" = []
         # The skills steering THIS run: the user-PINNED ones (mandatory) + one the PI auto-selects on
@@ -920,7 +926,8 @@ class ResearchLab:
                  "provider": report_tool_identity()}]}
                 for s in self._report_steps], approved_additions=self._approved_additions,
                 per_call={s.id: tuple(held) for s in self._approved_plan.steps
-                          if s.tool and (held := self._per_library_held(s.text))})
+                          if s.tool and (held := self._per_library_held(s.text))},
+                decided={sid: dict(v) for sid, v in self._decided_settings.items() if v})
             on_event = kwargs.get("on_event") or (args[1] if len(args) > 1 else None)
             if on_event is not None:
                 on_event({"type": "plan_adherence", **self._plan_adherence})
@@ -977,6 +984,7 @@ class ResearchLab:
             from ..mcp_plan_migration import PlanMigrationRequired
             raise PlanMigrationRequired("This changed saved plan needs the normal plan review before execution.")
         self._skipped_steps = []
+        self._decided_settings = {}
 
         if resume is not None:
             # Restored rounds carry tool calls, but skill outcomes live only in this ledger.
@@ -1581,9 +1589,9 @@ class ResearchLab:
             self._report_requested = True
             self._report_steps = report_steps
             emit({"type": "report_step", "steps": report_steps})
-        busy = [s for s in agenda if _is_report_busywork(s)]
+        busy = [s for s in agenda if _is_report_busywork(s) or _is_unnamed_report_step(s)]
         if busy and len(busy) < len(agenda):
-            agenda = [s for s in agenda if not _is_report_busywork(s)]
+            agenda = [s for s in agenda if s not in busy]
             emit({"type": "steps_pruned", "reason": "report_busywork", "dropped": busy})
 
         # Dependency-chain check (deterministic). A production plan planned ORA + GSEA whose step
@@ -1911,7 +1919,8 @@ class ResearchLab:
             emit({"type": "cycle_declined", "cycle": cycle, "reason": reason})
             return [], "pi_declined"
         steps = [str(s).strip() for s in (rev.get("agenda") or []) if str(s).strip()]
-        steps = [s for s in steps if not _is_report_busywork(s)][:self.config.max_steps]
+        steps = [s for s in steps if not (_is_report_busywork(s) or _is_unnamed_report_step(s))
+                 ][:self.config.max_steps]
         planned = len(steps)
         steps = code_gate.hold_code_steps(self, steps, emit, source="next_cycle")
         if len(steps) < planned and code_gate.nothing_runs(self, steps):
@@ -2539,14 +2548,31 @@ class ResearchLab:
         Returns ``[]`` on any failure (caller falls back to skip)."""
         tools = ", ".join(t.name for t in self.scientist.catalog if t.name != "finish")
         findings = (self._accepted_findings_block(prior_rounds) or "")[:1500]
+        pinned = self._pinned_settings(node.goal)
+        approved = "".join(
+            f"Settings approved with the plan for this step: `{tool}` — "
+            + ", ".join(f"{k}={json.dumps(v)}" for k, v in settings.items()) + "\n"
+            for tool, settings in pinned.items() if settings)
+        if approved:
+            # The researcher's pick of such an alternative changes the setting for this step
+            # (_decide_settings), read from the option's words; `name=value` is read reliably.
+            approved += ("An alternative that changes one of these settings writes the setting and "
+                         "its new value as `name=value`.\n")
+        # With model-written code off, an alternative that names no tool is not offered
+        # (code_gate.drop_code_alternatives): ask for the tool by name, so the options are ones
+        # that can run here (staging run ce35b698a323 offered an R script and a hand-written file).
+        no_code = ("" if model_written_code() else
+                   "This deployment runs no code the AI writes. Each alternative must name, in "
+                   "backticks, the tool from the list above that it runs; never propose writing a "
+                   "script, code or a file by hand.\n")
         try:
             raw = self._complete([
                 {"role": "system", "content": _ALTERNATIVES_SYSTEM},
                 {"role": "user", "content": (
                     f"Research goal: {question}\n\nStep that FAILED: {node.goal}\n"
                     f"Why it failed (Critic): {(critique or 'no usable result').strip()[:400]}\n\n"
-                    f"Tools available: {tools}\n"
-                    f"Accepted upstream findings:\n{findings or '(none)'}\n\n"
+                    f"Tools available: {tools}\n" + approved + no_code
+                    + f"Accepted upstream findings:\n{findings or '(none)'}\n\n"
                     "Propose the alternative approaches now (JSON array of short strings).")},
             ], role="plan")
             obj = safe_json_loads(raw)
@@ -2619,7 +2645,53 @@ class ResearchLab:
             return ("skip", "")
         if low == abort_opt.lower():
             return ("abort", "")
+        # The researcher's own pick (not the agent's self-heal above): a setting it names takes the
+        # value it gives, for this step.
+        self._decide_settings(node.goal, choice, emit)
         return ("retry", choice)   # a chosen alternative (or free text) ⇒ retry WITH it as guidance
+
+    def _decide_settings(self, step: str, choice: str, emit: EventFn) -> None:
+        """The researcher chose ``choice`` at the decision point of the failed ``step``. An approved
+        setting of the step's tool that its words give a new value (``plan_doc.chosen_settings``)
+        takes that value for the step's later attempts: :meth:`_pinned_settings` pins it in place of
+        the plan's. Only this step, and only the researcher's pick: an alternative the agent applied
+        itself (headless, timed out, asks spent) changes no approved setting.
+
+        Staging run ce35b698a323: the researcher picked "Re-run mcp_run_pseudobulk_de with group_key
+        set to majorclass", and the call still went out with the approved group_key=celltype. A
+        choice that names another tool, and no longer this step's, changes nothing here. Recorded
+        for the read-back against the plan (``check_adherence``'s ``decided``) as the researcher's
+        decision, not a difference from the plan."""
+        if self._approved_plan is None or not choice:
+            return
+        found = self._approved_plan.step_for(step)
+        if found is None or not found.tool:
+            return
+        pinned = dict(self._pinned_settings(step).get(found.tool) or {})
+        if not pinned:
+            return
+        from .tooling import _registered_tool
+        quoted = quote_tool_names([choice])[0]
+        named = {canonical_tool_name(t) for t in _declared_tools(quoted)}
+        registered = _registered_tool(quoted)
+        if registered:
+            named.add(canonical_tool_name(registered))
+        if named and canonical_tool_name(found.tool) not in named:
+            return
+        tool = next((t for t in getattr(self.scientist, "catalog", []) or [] if t.name == found.tool), None)
+        changed = chosen_settings(choice, pinned, getattr(tool, "parameters", None))
+        if not changed:
+            return
+        self._decided_settings.setdefault(found.id, {}).update(changed)
+        emit({"type": "plan_setting_decided", "step": step, "tool": found.tool, "choice": choice[:300],
+              "changed": [{"param": k, "approved": found.settings.get(k), "chosen": v}
+                          for k, v in changed.items()]})
+
+    def _decided_for(self, step: str) -> "dict[str, Any]":
+        """``{setting: value}`` the researcher chose for ``step`` at a decision point ({} for none)."""
+        found = self._approved_plan.step_for(step) if self._approved_plan is not None else None
+        decided = getattr(self, "_decided_settings", None) or {}
+        return dict(decided.get(found.id) or {}) if found is not None else {}
 
     def _run_langgraph(
         self,
@@ -4752,7 +4824,9 @@ class ResearchLab:
         """``{tool: settings}`` the approved plan fixes for this step ({} when it fixes none).
 
         A setting that describes one library is not among them when the run's data holds several
-        (:meth:`_per_library_held`): one plan value cannot be right for every library."""
+        (:meth:`_per_library_held`): one plan value cannot be right for every library. A setting the
+        researcher changed at this step's decision point has the value they chose
+        (:meth:`_decide_settings`)."""
         if self._approved_plan is None:
             return {}
         found = self._approved_plan.step_for(step)
@@ -4760,6 +4834,7 @@ class ResearchLab:
             return {}
         held = self._per_library_held(step)
         settings = {k: v for k, v in found.settings.items() if k not in held}
+        settings.update({k: v for k, v in self._decided_for(step).items() if k in settings})
         if not settings and self._scope.source != "explicit_mcp":
             return {}
         return {found.tool: settings}
@@ -4835,6 +4910,25 @@ class ResearchLab:
                      f"for {', '.join(rest)} alone, which would replace that result: make ONE call "
                      f"over all {len(libs)} libraries.")
         return note
+
+    @staticmethod
+    def _verify_resume_note(step: str, rounds: "list[LabRound]") -> str:
+        """What the brief of a step sent back says about the genes its earlier attempts read with
+        retigene-rag's verify_genes (``retigene.resume_note``): where to go on instead of offset 0. ''
+        for a first attempt, a step that never paged through verify_genes, and a deployment without
+        retigene-rag."""
+        from .. import retigene
+        from ..mcp_bridge import configured_servers
+        server = next((s for s in configured_servers() if s.name == retigene.SERVER), None)
+        if server is None:
+            return ""
+        calls = []
+        for rnd in rounds or []:
+            get = rnd.get if isinstance(rnd, dict) else lambda key, r=rnd: getattr(r, key, None)
+            if get("step") == step:
+                calls += [c for c in (get("scientist_result") or {}).get("steps") or [] if isinstance(c, dict)]
+        return retigene.resume_note(calls, verify=server.planner_name("verify_genes"),
+                                    record=server.planner_name("record_verdicts")) if calls else ""
 
     def _check_plan_tooling(self, agenda: "list[str]", emit: EventFn,
                             already_reported: "set[str]") -> "list[str]":
@@ -5161,7 +5255,10 @@ class ResearchLab:
         gets that tool's step (:func:`fixed_report_step`), one per such server, so its report is the
         server's code, not a model's summary (Jin Li, #102). ``write_report``, the manuscript the
         model writes, is added only when some analysis step uses no such skill."""
-        steps = [s for s in agenda if not _is_any_report_step(s)]
+        # The model's report step in its own words, naming no tool, is not an analysis step: it is
+        # replaced by the plan's report step when a report is asked for, and left out when not.
+        unnamed = [s for s in agenda if _is_unnamed_report_step(s)]
+        steps = [s for s in agenda if not _is_any_report_step(s) and s not in unnamed]
         drafted = [s for s in agenda if _is_report_step(s)]
         drafted_fixed = [s for s in agenda if _is_fixed_report_step(s)]
         declared: "list[str]" = []
@@ -5177,7 +5274,7 @@ class ResearchLab:
                                if declares(sk, "writes-report")})
             want = wants_written_report(question) or bool(declared)
         if not want:
-            dropped = [s for s in agenda if _is_any_report_step(s)]
+            dropped = [s for s in agenda if _is_any_report_step(s) or s in unnamed]
             if dropped:
                 emit({"type": "steps_pruned", "reason": "report_not_asked", "dropped": dropped})
             return steps
@@ -5221,7 +5318,8 @@ class ResearchLab:
         gets no others."""
         fixed = [s for s in before if _is_fixed_report_step(s)]
         report = [s for s in before if _is_report_step(s)]
-        return [s for s in after if not _is_any_report_step(s)] + fixed + report[:1]
+        return [s for s in after
+                if not (_is_any_report_step(s) or _is_unnamed_report_step(s))] + fixed + report[:1]
 
     def _apply_scope(self, agenda: list[str], emit: EventFn) -> list[str]:
         """Drop the steps the request ruled out (:class:`~aiscientist.agents.scope.RunScope`). The
@@ -5878,6 +5976,14 @@ class ResearchLab:
                    ". These values are applied to the call whatever you send; every other argument is yours to choose. ")
                 + "If a result shows one of them is wrong for this data, say so in "
                 "your answer — changing an approved value is the researcher's decision.")
+            decided = self._decided_for(plan_step if plan_step is not None else step)
+            if decided:
+                found_step = self._approved_plan.step_for(plan_step if plan_step is not None else step)
+                parts.append(
+                    "After this step failed, the researcher chose at the decision point to change "
+                    + ", ".join(f"{k} from {json.dumps(found_step.settings.get(k))} to {json.dumps(v)}"
+                                for k, v in decided.items())
+                    + ". That is their decision: the value above is the one they chose.")
         # The data the approved plan says this step reads (RCHENLAB/AiScientist#120).
         planned = self._approved_plan or self._plan_doc
         found = planned.step_for(plan_step if plan_step is not None else step) if planned is not None else None
@@ -5910,6 +6016,9 @@ class ResearchLab:
             plan_step if plan_step is not None else step, pinned, rounds)
         if one_call:
             parts.append(one_call)
+        resume = self._verify_resume_note(plan_step if plan_step is not None else step, rounds)
+        if resume:
+            parts.append(resume)
         parts.append("Execute THIS step with the tools, then call `finish` with what you found for this step.")
         brief = "\n\n".join(parts)
         emit({"type": "scientist_start", "step": step, "specialist": specialist.name})

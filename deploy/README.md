@@ -380,16 +380,22 @@ Namespace `aiscientist`, applied from [`k8s/host-backend.yaml`](k8s/host-backend
 | Object | What it does |
 |---|---|
 | Gateway `aiscientist-gateway` (class `eg`, Envoy Gateway) | listens on 80 and 443 for the host name and ends TLS with the Secret `aiscientist-cert` |
-| HTTPRoute `aiscientist` | HTTPS, every path, to the Service |
+| HTTPRoute `aiscientist` | HTTPS, every path, to the Service; the download paths without the request timeout |
 | HTTPRoute `aiscientist-redirect` | HTTP to HTTPS, 301 |
 | Service `aiscientist-app`, without a selector | port 8800 |
 | Endpoints `aiscientist-app` | the node's internal IP, port 8800: the host process |
 | ClientTrafficPolicy `aiscientist-upload-window` | the HTTP/2 flow-control window of the HTTPS listener: 8 MiB per stream, 32 MiB per connection |
 
-- **Request limit.** No timeout is set on the route, so Envoy Gateway's default applies: a
-  request must be answered within 15 seconds of its body arriving. Uploads are chunked and copied
-  to HPC3 in the background for this reason. A rule with `timeouts: { request: 0s }` lifts the
-  limit for the paths it matches.
+- **Request limit.** Envoy Gateway's default applies to every path but the downloads: a request
+  must be answered within 15 seconds of its body arriving. Uploads are chunked and copied to HPC3
+  in the background for this reason. The route's first rule sets `timeouts: { request: 0s }` for
+  the download paths, so a download may take as long as the line needs; the stream idle limit
+  still ends one that stops moving. The paths are `/api/file/…`, `/api/bundle/…`,
+  `/api/cellqc-result/…`, `/api/runs/<run>/download`, `/api/datasets/<id>/download` and
+  `/api/shared-datasets/<slug>/versions/<label>/download`. A new endpoint that streams a large
+  file needs a match in that rule: without one its download is cut after 15 s, and the browser
+  keeps the short file without an error. Check it with a download that takes longer than 15 s:
+  it must end with the whole file.
 - **Upload speed.** Browsers speak HTTP/2 to the proxy. With Envoy Gateway's default window of
   64 KiB per stream, a stream carries at most one window per round trip: under 1 MiB/s from a home
   connection, however fast the line. The ClientTrafficPolicy raises the window for this host's

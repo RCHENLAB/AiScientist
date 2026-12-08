@@ -14,7 +14,7 @@ whatever the plan came from:
 * a plan that would run without review (an approved saved plan, a resumed run): it is refused, and
   must be planned again (:func:`refuse_code_steps`);
 * a step proposed while the run executes (exploration, an alternative after a failed step): it is
-  not proposed (:func:`code_step`).
+  not proposed (:func:`code_step`, :func:`drop_code_alternatives`).
 
 Each function is a no-op with the switch on. The lab calls them at each place a plan can change;
 they are kept here, apart from the plan loop, so that loop can change without touching them.
@@ -30,7 +30,7 @@ from ..loop_utils import safe_json_loads
 from ..plan_doc import PlanStep
 from .models import LabResult
 from .step_kinds import _is_literature_step, _is_report_step
-from .tooling import _declared_tools, _primary_tool, _registered_tool
+from .tooling import _declared_tools, _primary_tool, _registered_tool, quote_tool_names
 
 if TYPE_CHECKING:
     from ..plan_doc import PlanDoc
@@ -241,9 +241,19 @@ def refuse_code_steps(agenda: "list[str]", plan: "PlanDoc | None",
 
 
 def drop_code_alternatives(options: "list[str]") -> "list[str]":
-    """Alternatives for a failed step that do not need model-written code."""
-    return [o for o in options if not (_declared_tools(o) & WITHHELD_TOOLS)] if not model_written_code() \
-        else list(options)
+    """Alternatives for a failed step that do not need model-written code: by the rule a plan step
+    is held by (:func:`code_step`), an option that names no tool, or a withheld one, is dropped.
+
+    An alternative is a short phrase, and its tool is often written bare ("Re-run
+    mcp_run_pseudobulk_de with group_key set to majorclass"), where a plan step would quote it. Its
+    tool names, and those of the registered tools by their scientific names, are quoted before it is
+    read; the option is returned as it was written. Staging run ce35b698a323 offered "Fit one
+    donor-level DESeq2 model ... using an R script" and "Count donors per sex ... writing that subset
+    to a new file", which name no tool: only model-written code could do them. The decision point's
+    own controls (Skip, Abort, Let the agent decide) are not alternatives and are never passed here."""
+    if model_written_code():
+        return list(options)
+    return [o for o, quoted in zip(options, quote_tool_names(list(options))) if not code_step(quoted)]
 
 
 def record(items: "Iterable[NotAvailable]") -> "list[dict[str, Any]]":

@@ -112,6 +112,95 @@ def index_available() -> bool:
     return bool(configured_index())
 
 
+def _server_result(call: dict) -> dict:
+    """The server's own result inside a call as the harness records it (the bridge wraps it as ``result``)."""
+    out = call.get("result")
+    if isinstance(out, dict) and isinstance(out.get("result"), dict):
+        out = out["result"]
+    return out if isinstance(out, dict) else {}
+
+
+def _listed(genes: "list[str]", limit: int = 20) -> str:
+    return ", ".join(genes[:limit]) + (" …" if len(genes) > limit else "")
+
+
+def resume_note(calls: "list[dict]", *, verify: str = "verify_genes", record: str = "record_verdicts") -> str:
+    """What the brief of a step sent back says about the genes its earlier attempts read with ``verify``, or ""
+    when they never paged through it. ``calls``: the step's earlier tool calls, oldest first, as the harness
+    records them; ``verify`` and ``record``: the planner names of verify_genes and record_verdicts.
+
+    The server keeps every verdict record_verdicts accepted and lists a gene that has one as a line, but a
+    retry still began at offset 0, and an attempt that ended before its one record_verdicts call kept nothing of
+    what it read (Jin's production run of 2026-12-06: the step ran out of turns after four of six pages and the
+    retry started from the first page). The note says where to go on: at the first gene without a verdict, or,
+    when every gene has one, only at the genes the reviewer names. Pure: no tool call."""
+    pages: list[tuple[str, str, int, list[str], "int | None", int]] = []
+    judged: dict[str, set[str]] = {}
+    for call in calls or []:
+        if not isinstance(call, dict) or not call.get("ok"):
+            continue
+        tool = str(call.get("tool") or "")
+        if tool not in (verify, record):
+            continue
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        out = _server_result(call)
+        outer = call.get("result") if isinstance(call.get("result"), dict) else {}
+        cid = str(out.get("curation_id") or args.get("curation_id") or "")
+        if not cid or out.get("error") or str(outer.get("status", "ok")).lower() == "error":
+            continue
+        have = judged.setdefault(cid, set())
+        if tool == record:
+            have.update(str(g) for g in out.get("accepted") or [])
+            continue
+        shown = [g for g in out.get("genes") or [] if isinstance(g, dict) and g.get("gene")]
+        have.update(str(g["gene"]) for g in shown if "recorded" in g and "claims" not in g)
+        have.update(str(g) for g in (out.get("recorded") or {}))
+        offset, total = out.get("offset"), out.get("total")
+        if str(args.get("genes") or "").strip() or not isinstance(offset, int) or not isinstance(total, int):
+            continue    # genes read by name are not a page of the list
+        grades = str(args.get("grades") or "A").replace(" ", "").upper()
+        nxt = out.get("next_offset")
+        pages.append((cid, grades, offset, [str(g["gene"]) for g in shown],
+                      nxt if isinstance(nxt, int) else None, total))
+    if not pages:
+        return ""
+    cid, grades = pages[-1][0], pages[-1][1]
+    same = [p for p in pages if p[0] == cid and p[1] == grades]
+    total = same[-1][5]
+    at: dict[int, str] = {}
+    for _, _, offset, genes, _, _ in same:
+        for i, gene in enumerate(genes):
+            at.setdefault(offset + i, gene)
+    done = judged.get(cid, set())
+    start = next((i for i in range(total) if at.get(i) not in done), total)
+    kept = [at[i] for i in sorted(at) if at[i] in done]
+    lost = [at[i] for i in sorted(at) if at[i] not in done]
+    which = f"`{verify}` for curation `{cid}`" + (f" (grades={grades})" if grades != "A" else "")
+    if start >= total:
+        return (f"Your earlier attempt at this step read every page of {which} and recorded a verdict on all "
+                f"{total} genes; the server keeps them. Do not page through `{verify}` again: read again only "
+                f"the genes the reviewer's critique names, with `{verify}` genes=<their symbols> (it shows a gene "
+                f"whole even when it has a verdict), and call `{record}` with those genes alone: a later verdict "
+                "replaces the earlier one.")
+    said = []
+    if kept:
+        said.append(f"The server keeps the verdicts your earlier attempt recorded on {len(kept)} of the {total} "
+                    f"genes of {which} ({_listed(kept)}); `{verify}` lists each of them as a line.")
+    if lost:
+        who, where = ("It", f"`{verify}`") if kept else ("Your earlier attempt", which)
+        them = "it" if len(lost) == 1 else "them"
+        said.append(f"{who} read {_listed(lost)} with {where} but ended before recording a verdict on {them}, "
+                    f"so that reading was not kept: read {them} again.")
+    if not said:
+        return ""
+    said.append((f"Go on with `{verify}` at offset={start}, not 0," if start else f"Start `{verify}` again at offset=0")
+                + " and page on by next_offset until it is null.")
+    said.append(f"Call `{record}` for the genes you have read every two or three pages, not only after the "
+                "last page, so that what you read is kept if the step ends early." if lost else
+                f"After the last page, call `{record}` with the genes you read in this attempt.")
+    return " ".join(said)
+
+
 class RetigeneAdapter:
     """retigene-rag's bindings and outputs; transport and tool schemas live in mcp_bridge."""
 
@@ -174,8 +263,14 @@ class RetigeneAdapter:
                       f"export RETIGENE_CHECK_MODEL={shlex.quote(b.model)} RETIGENE_REVIEW_MODEL={shlex.quote(b.model)}\n"
                       f"export RETIGENE_PRICE_IN={b.rates[0]!r} RETIGENE_PRICE_OUT={b.rates[1]!r}\n")
             if b.cap is not None:
-                asked = args.get("max_cost_usd")
-                args["max_cost_usd"] = round(min(float(asked), b.cap) if asked is not None else b.cap, 4)
+                # Never past what is left of the user's budget. 0 is the server's "no limit": a plan that
+                # carried it (or nothing a number can be read from) gets the budget's cap instead, so the
+                # server's own cost check stops the curation at that cap (RCHENLAB/AiScientist issue 179).
+                try:
+                    asked = float(args.get("max_cost_usd") or 0)
+                except (TypeError, ValueError):
+                    asked = 0.0
+                args["max_cost_usd"] = round(min(asked, b.cap) if asked > 0 else b.cap, 4)
             if not args.get("estimate_only"):
                 around = call.serving
             context = {"model": b.model, "metered": b.metered, "relay": call}

@@ -372,6 +372,21 @@ def test_files_list_includes_nested_and_serves_them(tmp_path, monkeypatch):
     assert served.status_code == 200 and served.content == b"gene,lfc\nCD3D,1.2\n"
 
 
+def test_files_list_leaves_out_hidden_and_temporary_files(tmp_path, monkeypatch):
+    """RCHENLAB/AiScientist issue 179: the Results panel listed the report's .report_tables.lua and
+    .report_tables.tex, which pandoc reads while rendering and nobody else."""
+    monkeypatch.setattr(gw_app, "CONSOLE_RUNS_DIR", tmp_path)
+    art = tmp_path / "tester" / "run0001" / "artifacts"
+    (art / "report").mkdir(parents=True)
+    (art / "report" / "report.md").write_text("# Report\n", encoding="utf-8")
+    for hidden in (".report_tables.lua", ".report_tables.tex", "report.md~", "draft.tmp"):
+        (art / "report" / hidden).write_text("x", encoding="utf-8")
+    (art / ".mcp-copy-1").mkdir()
+    (art / ".mcp-copy-1" / "table.csv").write_text("a\n", encoding="utf-8")
+    names = [f["path"] for f in _client().get("/api/files/tester/run0001").json()["files"]]
+    assert names == ["report/report.md"]
+
+
 def test_a_file_is_served_from_disk_with_ranges_and_never_cached_stale(tmp_path, monkeypatch):
     monkeypatch.setattr(gw_app, "CONSOLE_RUNS_DIR", tmp_path)
     art = tmp_path / "tester" / "run0001" / "artifacts"

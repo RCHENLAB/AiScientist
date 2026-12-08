@@ -300,23 +300,49 @@ class SlurmAnalysisExecutor:
 
     def wrote_checkpoint(self) -> "bool | None":
         """Does the run's HPC3 workspace hold an analysis checkpoint (``work/adata_*.h5ad``), the only
-        thing the result-dataset export reads? One ``ls`` over the session's SSH link, no Slurm job.
-        A run with none (a gene-table lookup, a search of the papers) queued the export job only to
-        hear "nothing to export": run 0c070eb6307d of RCHENLAB/AiScientist issue 152 waited 11 min 38 s
-        for that job's place in the queue after its answer was ready. None when it cannot tell; the
-        caller then submits the job as before."""
+        thing the result-dataset export reads? None when it cannot tell (:meth:`checkpoint_probe`)."""
+        seen = self.checkpoint_probe()
+        return None if seen is None else seen["wrote"]
+
+    def checkpoint_probe(self) -> "dict[str, Any] | None":
+        """What the result-dataset export would find in the run's HPC3 workspace, from one shell
+        command over the session's SSH link, no Slurm job: ``wrote`` (is there a ``work/adata_*.h5ad``)
+        and ``unchanged_from`` (the handed-on dataset the run adopted, when its checkpoints are still
+        exactly what the adoption wrote; '' otherwise). Either way the export job would only wait for
+        a place in the queue to say "nothing to export": run 0c070eb6307d of RCHENLAB/AiScientist
+        issue 152 waited 11 min 38 s for it after its answer was ready, and a run that only drew a
+        schematic of the processed dataset it started from exported a 145 MB copy of it (issue 179).
+        None when it cannot tell; the caller then submits the job as before, and the export decides."""
         if self.remote is None or not self.remote_workspace:
             return None
+        from ..tools.api import RESULT_DATASET_ADOPTION_RECORD, adoption_unchanged
         work = shlex.quote(f"{self.remote_workspace.rstrip('/')}/work")
+        record = shlex.quote(RESULT_DATASET_ADOPTION_RECORD)
         try:
             res = self.remote.exec(f'for f in {work}/adata_*.h5ad; do if [ -f "$f" ]; then echo found; '
-                                   f'break; fi; done; echo checked', timeout=30)
+                                   f'stat -c "stamp %s %Y %n" "$f" 2>/dev/null; fi; done; '
+                                   f'if [ -f {work}/{record} ]; then printf "record "; '
+                                   f'head -c 262144 {work}/{record}; echo; fi; echo checked', timeout=30)
         except Exception:  # noqa: BLE001 - an unanswered probe leaves the decision to the job
             return None
         lines = res.out.splitlines() if res.ok else []
         if not lines or lines[-1].strip() != "checked":
             return None
-        return any(line.strip() == "found" for line in lines)
+        stamps: dict[str, list[str]] = {}
+        record_json: Any = None
+        for line in lines:
+            if line.startswith("stamp "):
+                parts = line.split(" ", 3)
+                if len(parts) == 4:
+                    stamps[parts[3].rsplit("/", 1)[-1]] = parts[1:3]
+            elif line.startswith("record "):
+                try:
+                    record_json = json.loads(line[len("record "):])
+                except ValueError:
+                    record_json = None
+        wrote = any(line.strip() == "found" for line in lines)
+        return {"wrote": wrote,
+                "unchanged_from": adoption_unchanged(record_json, stamps) if wrote and record_json else ""}
 
     # -- a tool's declared dependency, installed for this run only ------------------------------
 

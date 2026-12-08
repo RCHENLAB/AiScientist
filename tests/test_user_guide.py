@@ -56,3 +56,16 @@ def test_console_help_links_open_the_guide():
     for a in links:
         assert f'href="{GUIDE_URL}"' in a and 'target="_blank"' in a and 'rel="noopener"' in a
     assert (ROOT / GUIDE_URL.split("/blob/main/", 1)[1]).exists()
+
+
+def test_readme_opens_with_the_guide():
+    """The front page links both languages of the guide first, right under its title. README.zh-CN.md
+    is not published, so the public mirror checks README.md only."""
+    for name in ("README.md", "README.zh-CN.md"):
+        readme = ROOT / name
+        if not readme.exists():
+            continue
+        lines = readme.read_text(encoding="utf-8").splitlines()
+        assert lines[0] == "# AiScientist"
+        first = next(line for line in lines[1:] if line.strip())
+        assert "](docs/user_guide/README.md)" in first and "](docs/user_guide/README.zh-CN.md)" in first, name

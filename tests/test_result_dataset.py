@@ -422,6 +422,83 @@ def test_the_checkpoint_probe_reads_the_run_workspace_over_ssh(remote, expected)
     assert "sbatch" not in remote.commands[0]
 
 
+def test_the_run_card_names_the_export_while_its_job_runs(tmp_path):
+    """Issue 179: while a CellQC run exported its dataset, the run card said "Running mcp_run_cellqc"
+    with the export job's Slurm id. Now its live line names the export, the job is labelled with
+    it, and the line is cleared when the export is over."""
+    from aiscientist.gateway import app
+
+    pushed, labels = [], []
+
+    class Executor:
+        should_cancel = None
+
+        def checkpoint_probe(self):
+            return {"wrote": True, "unchanged_from": ""}
+
+        def run_tool(self, name, args, ctx):
+            labels.append((app._USAGE_STEP.get(), app._RUN_STEP.get(), list(pushed)))
+            return {"status": "skipped", "reason": "test"}
+
+    conn = _export_conn(tmp_path)
+    conn.push = pushed.append
+    token = app._RUN_STEP.set("s3")
+    try:
+        asyncio.run(app._export_result_dataset(conn, "r1", {}, Executor(), "q", lambda *a, **k: None))
+    finally:
+        app._RUN_STEP.reset(token)
+    assert labels == [(app.EXPORT_STEP_LABEL, None,
+                       [{"type": "run_status", "text": "📦 Exporting the processed dataset…"}])]
+    assert pushed[-1] == {"type": "run_status", "text": ""}
+
+
+def test_the_probe_sees_a_run_that_changed_nothing_in_the_dataset_it_adopted():
+    """Issue 179: one SSH command reads the checkpoints' sizes and times and the adoption record, so
+    a run that changed nothing in its handed-on input queues no export job."""
+    from aiscientist.gateway.slurm_analysis import SlurmAnalysisExecutor
+    record = json.dumps({"adopted": {"from": "S1.processed.h5ad"},
+                         "stamps": {"adata_qc.h5ad": [100, 7], "adata_clustered.h5ad": [80, 8]}})
+    base = ("found\nstamp 100 7 /dfs3b/u/run 1/work/adata_qc.h5ad\n"
+            "found\nstamp 80 8 /dfs3b/u/run 1/work/adata_clustered.h5ad\n")
+
+    def probe(stdout):
+        remote = _Remote(stdout)
+        ex = SlurmAnalysisExecutor(remote=remote, container_image="img", remote_workspace="/dfs3b/u/run 1/",
+                                   scratch_dir="/dfs3b/u/s")
+        return ex.checkpoint_probe(), remote.commands[0]
+
+    seen, command = probe(base + f"record {record}\nchecked\n")
+    assert seen == {"wrote": True, "unchanged_from": "S1.processed.h5ad"}
+    assert "'/dfs3b/u/run 1/work'/.adopted.json" in command and "sbatch" not in command
+    # A rewritten checkpoint, one more of the run's own, no record, an unreadable record: export.
+    assert probe(base.replace("80 8", "80 9") + f"record {record}\nchecked\n")[0]["unchanged_from"] == ""
+    assert probe(base + "found\nstamp 5 9 /w/adata_de.h5ad\n"
+                 + f"record {record}\nchecked\n")[0]["unchanged_from"] == ""
+    assert probe(base + "checked\n")[0] == {"wrote": True, "unchanged_from": ""}
+    assert probe(base + "record {not json\nchecked\n")[0] == {"wrote": True, "unchanged_from": ""}
+
+
+def test_an_unchanged_adoption_submits_no_export_job(tmp_path):
+    from aiscientist.gateway.app import _export_result_dataset
+
+    said, jobs = [], []
+
+    class Executor:
+        should_cancel = None
+
+        def checkpoint_probe(self):
+            return {"wrote": True, "unchanged_from": "S1.processed.h5ad"}
+
+        def run_tool(self, name, args, ctx):
+            jobs.append(name)
+
+    out = asyncio.run(_export_result_dataset(_export_conn(tmp_path), "r1", {}, Executor(), "q",
+                                             lambda *a, **k: said.append(a)))
+    assert out is None and jobs == []
+    assert said == [("info", "lab", "No processed dataset to export: the run changed nothing in the "
+                                    "processed dataset it started from (S1.processed.h5ad)")]
+
+
 def test_the_checkpoint_probe_needs_a_remote_workspace():
     from aiscientist.gateway.slurm_analysis import SlurmAnalysisExecutor
     assert SlurmAnalysisExecutor(remote=None, container_image="img", scratch_dir="/s").wrote_checkpoint() is None

@@ -3797,6 +3797,7 @@ async def list_files(owner: str, run_id: str, request: Request) -> JSONResponse:
     if base is None:
         return JSONResponse({"files": []})
     from ..agents.skill_outputs import file_labels
+    from ..reporting.report_folder import TEMP_RE
     # A file a declared output matched carries its declared description and the step that made it
     # (process/declared_outputs.json; RCHENLAB/AiScientist issue 10).
     labels = file_labels(base)
@@ -3805,6 +3806,10 @@ async def list_files(owner: str, run_id: str, request: Request) -> JSONResponse:
         if not p.is_file():
             continue
         rel = p.relative_to(base).as_posix()
+        # Hidden and temporary files (the report's .report_tables.lua/.tex, a copy in progress) are
+        # the application's, not results: the report folder leaves them out too (issue 179).
+        if any(TEMP_RE.search(part) for part in PurePosixPath(rel).parts):
+            continue
         row = {"path": rel, "name": p.name, "kind": _file_kind(p.name), "size": p.stat().st_size,
                "url": f"/api/file/{owner}/{run_id}/{rel}"}
         if rel in labels:
@@ -14530,6 +14535,10 @@ def _lab_event_to_chat(ev: dict[str, Any]) -> list[dict[str, Any]]:
         for o in list(ev.get("overrode") or [])[:6]:
             progress(f"📌 `{ev.get('tool')}`: used {o.get('param')} = {o.get('approved')!r} from the "
                      f"approved plan (the model sent {o.get('model')!r}).", level="warning")
+    elif t == "plan_setting_decided":
+        for c in list(ev.get("changed") or [])[:6]:
+            progress(f"📌 `{ev.get('tool')}`: {c.get('param')} = {c.get('chosen')!r}, from your choice at "
+                     f"the decision point, replaces the approved {c.get('approved')!r} for this step.")
     elif t == "plan_setting_per_library":
         held = dict(ev.get("settings") or {})
         libs = [str(x) for x in ev.get("libraries") or []]
@@ -14544,15 +14553,18 @@ def _lab_event_to_chat(ev: dict[str, Any]) -> list[dict[str, Any]]:
     elif t == "plan_adherence":
         rows = list(ev.get("steps") or [])
         off = [r for r in rows if r.get("status") != "as_planned"]
+        # A setting the researcher changed at a decision point is theirs, like a step they added.
+        decided = [r for r in rows if r.get("status") == "as_planned" and r.get("decided")]
         unplanned = list(ev.get("unplanned") or [])
         added = list(ev.get("added") or [])
         head = (f"🧾 Plan check — {ev.get('as_planned', 0)} of {ev.get('total', 0)} approved steps "
                 f"ran as approved")
-        if not off and not unplanned and not added:
+        if not off and not unplanned and not added and not decided:
             progress(head + ".")
         else:
             from ..agents.plan_doc import describe_status, split_step
             lines = [f"   step {r.get('step')} ({r.get('title')}): {describe_status(r)}" for r in off[:10]]
+            lines += [f"   step {r.get('step')} ({r.get('title')}): {describe_status(r)}" for r in decided[:6]]
             # A step the researcher said yes to mid-run is theirs; only the other kind is a warning.
             lines += [f"   added during the run with your approval: {split_step(str(u))[0] or str(u)[:100]}"
                       for u in added[:6]]
@@ -15063,6 +15075,10 @@ def _write_run_state(art: Path, result: Any, guidance: str | None, decisions: di
         print(f"[lab] run_state persist failed: {exc}")
 
 
+#: What the run card calls the export job (the step its Slurm job runs for).
+EXPORT_STEP_LABEL = "Exporting the processed dataset"
+
+
 async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dict, analysis_executor: Any,
                                  question: str, emit: Callable[..., Any]) -> "dict | None":
     """Hand on the processed dataset before the checkpoints are released (tools/_lib/result_dataset).
@@ -15093,17 +15109,36 @@ async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dic
     with run_monitor.timed_stage("result_export", category="observation", backend=meta["location"]) as span:
         if on_hpc:
             # A run that wrote no checkpoint has nothing to hand on, and the export job would only wait
-            # for a place in the queue to say so (issue 152, run 0c070eb6307d: 11 min 38 s).
-            probe = getattr(analysis_executor, "wrote_checkpoint", None)
+            # for a place in the queue to say so (issue 152, run 0c070eb6307d: 11 min 38 s). Nor has a
+            # run that changed nothing in the processed dataset it started from (issue 179).
+            probe = getattr(analysis_executor, "checkpoint_probe", None)
+            legacy = getattr(analysis_executor, "wrote_checkpoint", None)
             try:
-                wrote = await asyncio.to_thread(probe) if callable(probe) else None
+                if callable(probe):
+                    seen = await asyncio.to_thread(probe)
+                else:
+                    wrote = await asyncio.to_thread(legacy) if callable(legacy) else None
+                    seen = None if wrote is None else {"wrote": wrote}
             except Exception:  # noqa: BLE001 - an unanswered probe leaves the decision to the job
-                wrote = None
-            if wrote is False:
+                seen = None
+            seen = seen if isinstance(seen, dict) else {}
+            if seen.get("wrote") is False:
                 span.end("skipped", reason_code="no_checkpoint")
                 emit("info", "lab", "No processed dataset to export: the run wrote no analysis checkpoint "
                                     "(work/adata_*.h5ad) to export")
                 return None
+            if seen.get("unchanged_from"):
+                span.end("skipped", reason_code="adopted_unchanged")
+                emit("info", "lab", "No processed dataset to export: the run changed nothing in the "
+                                    f"processed dataset it started from ({seen['unchanged_from']})")
+                return None
+        # The run card's live line still named the last step's tool ("Running mcp_run_cellqc") while
+        # the export job ran under it (RCHENLAB/AiScientist issue 179): it says what runs now, the
+        # job is labelled with it, and the line is cleared when the export is over.
+        push = getattr(conn, "push", None)
+        if callable(push):
+            push({"type": "run_status", "text": "📦 Exporting the processed dataset…"})
+        label, step_key = _USAGE_STEP.set(EXPORT_STEP_LABEL), _RUN_STEP.set(None)
         try:
             if on_hpc:
                 ctx = SimpleNamespace(workspace=conn.workspace / run_id, decisions=dict(decisions))
@@ -15123,10 +15158,15 @@ async def _export_result_dataset(conn: "Connection", run_id: str, decisions: dic
             span.end("failed")
             emit("warning", "lab", f"Processed dataset not exported (non-fatal): {exc}")
             return None
+        finally:
+            _USAGE_STEP.reset(label)
+            _RUN_STEP.reset(step_key)
+            if callable(push):
+                push({"type": "run_status", "text": ""})
         result = out if isinstance(out, dict) else {}
         status = result.get("status")
         if status == "skipped":
-            span.end("skipped", reason_code="exporter_skipped")
+            span.end("skipped", reason_code=str(result.get("reason_code") or "exporter_skipped"))
             emit("info", "lab", f"No processed dataset to export: {result.get('reason', '')}")
             return None
         if status != "ok":
@@ -15591,6 +15631,10 @@ async def _write_report(conn: "Connection | None", art: Path, result: Any, quest
     # Enforce the display policy after every writer/reviewer, including Stop and fallback.
     # Original diagnostic data and optional generated excerpts remain downloadable.
     report_md = _default_qc_display(report_md, art, result, question=question)
+    # No path of this host in what the reader gets, whoever wrote the line: code, the writer model or
+    # a tool's text it quoted (issue 37). Before the number check, so its statement checks the text
+    # the reader gets; again at the end, for what is added after it. HPC3 paths stay.
+    report_md = redact_server_paths(report_md)
     # How we know it is right: every number traced to the run's outputs, what each label rests
     # on, the QC arithmetic, unfinished steps. Built by code on the FINAL text. The statement is
     # report/verification.md and the end of the technical report; the written report does not carry
@@ -15613,6 +15657,7 @@ async def _write_report(conn: "Connection | None", art: Path, result: Any, quest
     report_title, report_md = _promote_doc_title(report_md, "AiScientist Research Report")
     if untested_md:
         report_md = untested_md + "\n" + report_md
+    report_title, report_md = redact_server_paths(report_title), redact_server_paths(report_md)
     try:
         if abandoned():
             # Skip pandoc (and its Slurm job) but never the .md — the bundle must still carry a
@@ -17117,8 +17162,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             reply = await asyncio.to_thread(_qc_chat_reply, art, result)
             if reply:
                 result.final_answer = reply
-            result.final_answer = _default_qc_display(result.final_answer or "", art, result,
-                                                      question=req.question)
+            result.final_answer = redact_server_paths(_default_qc_display(
+                result.final_answer or "", art, result, question=req.question))
             try:
                 # The same lines in the folder, so a downloaded bundle says what QC did. It is also
                 # what marks the run finished for the next message in this chat to continue.
@@ -17138,7 +17183,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             # No written report was asked for (RCHENLAB/AiScientist#102): the answer is the chat
             # reply, and report/summary.md keeps it in the folder (it also marks the run finished, so
             # the next message in this chat can continue from it). write_report, an MCP tool, can
-            # still write the report of this run later.
+            # still write the report of this run later. Like every answer, without this host's paths.
+            result.final_answer = redact_server_paths(result.final_answer or "")
             try:
                 (art / "report").mkdir(parents=True, exist_ok=True)
                 (art / "report" / "summary.md").write_text(result.final_answer or "",
@@ -17188,8 +17234,9 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             result.final_answer = untested_md + "\n" + (result.final_answer or "")
         if unavailable_md:
             result.final_answer = unavailable_md + "\n" + (result.final_answer or "")
-        result.final_answer = _default_qc_display(result.final_answer or "", art, result,
-                                                  question=req.question)
+        # The chat answer, its replay and the run's record: no path of this host (issue 37).
+        result.final_answer = redact_server_paths(_default_qc_display(
+            result.final_answer or "", art, result, question=req.question))
         conn.push({"type": "chat_token", "token": result.final_answer or "(no report produced)"})
         conn.push({"type": "chat_done"})
         if later_asks:
@@ -18940,7 +18987,7 @@ def _qc_chat_reply(art: Path, result: Any) -> str:
     lines += [f"- ⚠️ {w}" for w in warnings]
     for rd in _result_dataset_pointers(art):
         layer = str(rd.get("counts_layer") or "").split(":")[0].strip()
-        where = (f"saved in your data (`{rd['saved_to']}`)" if rd.get("saved_to") else
+        where = (_saved_in_your_data(rd) if rd.get("saved_to") else
                  ("kept on HPC3" if rd.get("location") == "hpc3" else "kept on the server")
                  + (f" {_keep_for(rd['kept_days'], bool(rd.get('until_disconnect')))}"
                     if rd.get("kept_days") else "")
@@ -19419,13 +19466,21 @@ def _result_dataset_line(art: Path) -> str:
     return "\n\n".join(_one_result_dataset_line(rd) for rd in _result_dataset_pointers(art))
 
 
+def _saved_in_your_data(rd: dict) -> str:
+    """Where a result dataset saved to the user's data is, as the user finds it: by the name Files →
+    Datasets lists it under. Never its ``saved_to``, a folder on this server or on HPC3 (issue 37):
+    runs 075f0b9c0e0b and 82f367507170 printed ``/data/…/users/<account>/datasets/<uuid>/original/…``
+    in their reports."""
+    return f"saved in your data as `{rd['name']}`, listed in Files → Datasets"
+
+
 def _one_result_dataset_line(rd: dict) -> str:
     shape = f"{int(rd.get('n_cells') or 0):,} cells x {int(rd.get('n_genes') or 0):,} genes"
     obs = [str(c) for c in (rd.get("obs_columns") or []) if str(c) in (
         "cell_type", "leiden", "louvain", "sampleid", "cluster_note", "doublet_score")]
     where = ("kept beside the run on HPC3" if rd.get("location") == "hpc3" else "kept on the server")
     days = rd.get("kept_days")
-    kept = (f"It is saved in your data (`{rd['saved_to']}`) and listed in Files → Datasets." if rd.get("saved_to")
+    kept = (f"It is {_saved_in_your_data(rd)}." if rd.get("saved_to")
             else f"It is {where}"
             + (f" {_keep_for(days, bool(rd.get('until_disconnect')))}" if days else "")
             + " — Runs → “Save to my data” keeps it as one of your datasets.")

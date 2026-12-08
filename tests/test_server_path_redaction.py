@@ -7,6 +7,7 @@ anything a user sees, keeping a traceback frame's module path and any other path
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -621,3 +622,84 @@ def test_saving_again_answers_with_the_name_too(gw, tmp_path, monkeypatch):
     again = _client(gw).post("/api/result-datasets/cur123/save?what=tables").json()
     assert again["already"] is True and again["name"] == first["name"] and first["name"]
     assert again["path"] == first["path"], "the reply keeps the path for the console's own use"
+
+
+_QC_RESULT = {"status": "ok", "cells_before": 15872, "cells_after": 14553, "genes_after": 33696,
+              "thresholds": {"min_counts": 500, "min_features": 300, "max_pct_mt": 10.0}}
+
+
+@pytest.mark.parametrize("location,saved_to", [
+    ("gateway", f"/data/aiscientist/data/users/alice/datasets/{UUID}/original/pbmc.processed.r7.h5ad"),
+    ("hpc3", "/dfs3b/ruic20_lab/alice/AiScientist_results/pbmc.processed.r7.h5ad"),
+])
+def test_a_saved_result_dataset_is_named_in_the_report_and_the_chat_never_by_its_folder(
+        tmp_path, monkeypatch, location, saved_to):
+    """Runs 075f0b9c0e0b and 82f367507170 wrote in report/report.md: "It is saved in your data
+    (`/data/aiscientist/data/users/<account>/datasets/<uuid>/original/<name>.h5ad`) and listed in
+    Files → Datasets." The chat reply of a QC-only run, and its summary.md, said the same."""
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    from aiscientist.gateway import app as gw_app
+
+    monkeypatch.setenv("AISCIENTIST_DATA_ROOT", "/data/aiscientist/data")
+    name = "pbmc.processed.r7.h5ad"
+    art = tmp_path / "artifacts"
+    (art / "data").mkdir(parents=True)
+    (art / "data" / "dataset_results.json").write_text(json.dumps({
+        "dataset_path": "/srv/uploads/pbmc.h5ad", "cells": 15872, "genes": 33696}))
+    (art / "data" / "result_dataset.json").write_text(json.dumps({
+        "name": name, "path": saved_to, "saved_to": saved_to, "location": location,
+        "n_cells": 14553, "n_genes": 33696, "counts_layer": "the raw integer UMI counts"}))
+    result = SimpleNamespace(rounds=[{"step": "QC", "verdict": {"verdict": "accept"},
+                                      "scientist_result": {"steps": [
+                                          {"tool": "run_scanpy_qc", "ok": True, "result": _QC_RESULT}]}}],
+                             agenda=["QC"])
+    texts = {"dataset line": gw_app._result_dataset_line(art),
+             "QC report": gw_app._qc_report_md("# Quality-control report\n", art),
+             "short report": gw_app._build_brief_report(art, "Run QC", result),
+             "chat reply": gw_app._qc_chat_reply(art, result)}
+    for where, text in texts.items():
+        assert saved_to not in text and "/datasets/" not in text and "AiScientist_results" not in text, where
+        assert f"saved in your data as `{name}`, listed in Files → Datasets" in text, where
+
+
+def test_what_a_report_writer_quoted_loses_the_server_path_but_not_the_hpc3_one(tmp_path, monkeypatch):
+    """The backstop under every report kind (the manuscript, the short and the QC report, and
+    write_report for a finished run): report.md, and the text its verification statement checks,
+    carry no path of this host, whoever wrote the line."""
+    import asyncio
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    from aiscientist.gateway import app as gw_app
+    from aiscientist.reporting import report as reporting
+
+    monkeypatch.setenv("AISCIENTIST_DATA_ROOT", "/data/aiscientist/data")
+    server = f"/data/aiscientist/data/users/alice/datasets/{UUID}/original/pbmc.h5ad"
+    hpc3 = "/dfs3b/ruic20_lab/alice/run7/result/pbmc.h5ad"
+    body = f"# QC of pbmc\n\nThe input was `{server}`; the copy on HPC3 is `{hpc3}`.\n"
+    checked, rendered = [], []
+    monkeypatch.setattr(gw_app, "_verification_statement",
+                        lambda md, *a, **k: checked.append(md) or ("", {}))
+    monkeypatch.setattr(reporting, "build_pdf_report",
+                        lambda md, out_dir, **k: rendered.append(md) or {"status": "markdown_only"})
+
+    async def no_narrative(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(gw_app, "_write_report_narrative", no_narrative)
+    monkeypatch.setattr(gw_app, "_review_and_finalize_report", lambda draft, *a: draft)
+    result = SimpleNamespace(final_answer=body, rounds=[], agenda=[])
+
+    def offline(*_a, **_k):
+        raise RuntimeError("no model here: only the technical report would call one")
+
+    asyncio.run(gw_app._write_report(
+        None, tmp_path, result, "Run QC and write a report",
+        complete_fn=offline,
+        report_render_fn=None, emit=lambda *a, **k: None, say_key=lambda *a, **k: None,
+        qc_report=True))
+    for text in (rendered[0], checked[0]):
+        assert server not in text and "/data/aiscientist" not in text
+        assert "`…/pbmc.h5ad`" in text and hpc3 in text

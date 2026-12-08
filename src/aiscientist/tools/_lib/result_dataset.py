@@ -153,6 +153,10 @@ def export(workspace: "str | Path", name: str, meta: "dict[str, Any] | None" = N
     libraries, its last CellQC call QC'd the two mouse ones, and the file named after all three held
     31,303 mouse cells only. It is named after its own libraries and species instead, as each
     species' dataset is."""
+    same = adopted_unchanged(workspace)
+    if same:
+        return {"status": "skipped", "reason_code": "adopted_unchanged",
+                "reason": f"the run changed nothing in the processed dataset it started from ({same})"}
     meta = dict(meta or {})
     bound = [str(lib) for lib in meta.pop("bound_libraries", None) or [] if str(lib)]
     names = {str(k): str(v) for k, v in (meta.pop("library_names", None) or {}).items()}
@@ -377,6 +381,41 @@ def already_processed(adata: Any) -> "str | None":
 ADOPTION_RECORD = ".adopted.json"
 
 
+def _stamp(path: Path) -> "list[int]":
+    """A checkpoint's size and modification time (whole seconds): what tells a file a step wrote
+    from the one :func:`adopt` wrote. Whole seconds, because the HPC3 probe reads them with
+    ``stat -c %Y``; a step rewrites a checkpoint minutes after the adoption, never in its second."""
+    st = path.stat()
+    return [int(st.st_size), int(st.st_mtime)]
+
+
+def unchanged_adoption(record: Any, stamps: "dict[str, Any]") -> str:
+    """The name of the handed-on dataset when the run's checkpoints (``stamps``: file name ->
+    [size, mtime]) are exactly what :func:`adopt` wrote from it (``record``, its ``.adopted.json``),
+    else ''. Such a run changed nothing in its input, so there is nothing new to hand on: a run that
+    only inspected a processed dataset and drew a schematic exported a 145 MB copy of it to the
+    user's data (RCHENLAB/AiScientist issue 179). Any other ``adata_*.h5ad``, or one rewritten,
+    and the export goes on."""
+    try:
+        name = str(record["adopted"]["from"])
+        written = {str(k): [int(x) for x in v] for k, v in record["stamps"].items()}
+        seen = {str(k): [int(x) for x in v] for k, v in stamps.items()}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return ""
+    return name if written and written == seen else ""
+
+
+def adopted_unchanged(workspace: "str | Path") -> str:
+    """:func:`unchanged_adoption` for the checkpoints of ``<workspace>/work`` on this disk."""
+    work = Path(workspace) / "work"
+    try:
+        record = json.loads((work / ADOPTION_RECORD).read_text(encoding="utf-8"))
+        stamps = {p.name: _stamp(p) for p in work.glob("adata_*.h5ad") if p.is_file()}
+    except (OSError, ValueError):
+        return ""
+    return unchanged_adoption(record, stamps)
+
+
 def _adoption_record(work: Path, src: Path) -> "dict[str, Any] | None":
     """What :func:`adopt` wrote into ``work`` from this same file, or None: the checkpoints there
     then come from somewhere else (this run's own QC, another dataset) and stay untouched."""
@@ -459,7 +498,8 @@ def adopt(workspace: "str | Path", source: "str | Path") -> "dict[str, Any]":
         "counts_layer": str(adata.uns.get("counts_layer") or ""),
     }
     try:
-        record = {"source": str(src), "size": src.stat().st_size, "adopted": adopted}
+        record = {"source": str(src), "size": src.stat().st_size, "adopted": adopted,
+                  "stamps": {n: _stamp(work / n) for n in written}}
         (work / ADOPTION_RECORD).write_text(json.dumps(record), encoding="utf-8")
     except (OSError, TypeError, ValueError):  # the record only saves a second adoption an error
         pass

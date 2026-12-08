@@ -50,7 +50,9 @@ Then the agent reads each gene the pipeline graded A in its paper and records a 
    `record_verdicts` keeps a verdict per gene: confirmed, B or N, each resting on a sentence the agent quotes.
    The server checks the quote verbatim, refuses a verdict that would raise a grade, and takes a verdict only
    on a gene `verify_genes` has shown. A gene that already has a verdict is listed as one line, so a step done
-   again reads only the genes it has not judged. These calls read the corpus through a look-up the server keeps
+   again reads only the genes it has not judged. A step sent back is told where to go on: at the first gene
+   without a verdict, or, when every gene has one, only at the genes the reviewer names; when the earlier
+   attempt ended before recording, the retry records every two or three pages. These calls read the corpus through a look-up the server keeps
    in the user's tool cache (built with the curation), not by loading it: a few seconds each.
 
 `get_genes` returns the table with the grade after the agent's reading (`final_grade`); an A gene the agent did

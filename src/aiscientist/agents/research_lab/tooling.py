@@ -612,6 +612,22 @@ def retick_tools(steps: "list[str]", names: "Iterable[str]") -> "list[str]":
     return [bare.sub(r"`\1`", step) for step in steps]
 
 
+def quote_tool_names(texts: "list[str]") -> "list[str]":
+    """``texts`` with every tool name written bare put in backticks, as a plan step quotes it:
+    the catalog's names and the registered tools' scientific names (`run_pseudobulk_de` for
+    `mcp_run_pseudobulk_de`). For short phrases that name a tool in passing, such as the
+    alternatives offered after a failed step, so the step readers (``_declared_tools``,
+    ``_primary_tool``, ``_registered_tool``) see the tool they name."""
+    known = _known_tool_names()
+    names: "set[str]" = set(known)
+    if known:
+        try:
+            names |= set(_registered_by_scientific_name(known))
+        except Exception:  # noqa: BLE001 - classification degrades, it does not fail
+            pass
+    return retick_tools(list(texts), names)
+
+
 def _first_sentence(does: str) -> str:
     return re.split(r"(?<=\.)\s+", " ".join((does or "").split()), maxsplit=1)[0].rstrip(".")
 

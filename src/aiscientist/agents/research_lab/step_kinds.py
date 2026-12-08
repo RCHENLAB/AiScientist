@@ -389,6 +389,30 @@ def _is_fixed_report_step(step: str) -> bool:
     return bool(declared) and declared <= _fixed_report_tools()
 
 
+# The planner sometimes writes the report step in its own words and names no tool:
+#   "**Written report** — Produce the PDF and DOCX report of the annotation, the clustering and
+#    marker results, and the cell-type calls, drawn from the accepted results of the steps above."
+# Nothing recognised it as the report step, so the plan kept it beside the ``write_report`` step it
+# was given, and with model-written code off the code gate listed it as not available although the
+# report was written. It is the report step: titled as the report, and no tool of its own. The
+# title names the report as a thing ("Written report", "Report generation (PDF and DOCX)"); a title
+# that uses the verb ("Report the tables") is some other step.
+_REPORT_TITLE_RE = re.compile(
+    r"\b(?:reports?|manuscript)(?:\s+(?:generation|writing|preparation|deliverables?))?"
+    r"\s*(?:\([^)]*\))?\s*$", re.I)
+
+
+def _is_unnamed_report_step(step: str) -> bool:
+    """A step titled as the report ("Written report", "Final report") that names no tool."""
+    from ..plan_doc import split_step
+    from .tooling import _registered_tool
+    text = step or ""
+    if _declared_tools(text) or _registered_tool(text) or _is_literature_step(text):
+        return False
+    title, _ = split_step(text)
+    return bool(title and _REPORT_TITLE_RE.search(title))
+
+
 def _is_any_report_step(step: str) -> bool:
     """A report step of either kind: ``write_report`` or an MCP server's own report tool."""
     return _is_report_step(step) or _is_fixed_report_step(step)

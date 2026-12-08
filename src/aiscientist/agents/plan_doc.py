@@ -1127,6 +1127,100 @@ def pin_args(args: "Mapping[str, Any]", pinned: "Mapping[str, Any]") -> "tuple[d
     return out, overrode
 
 
+# --- a setting the researcher changes at a decision point ------------------------------------------
+
+_QUOTED_OR_BARE = r"(?:`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|[A-Za-z0-9_.+\-/]+)"
+_SETTING_VALUE = r"(?:`(?P<tick>[^`\n]+)`|\"(?P<dq>[^\"\n]+)\"|'(?P<sq>[^'\n]+)'|(?P<bare>[A-Za-z0-9_.+\-/]+))"
+_SET_VERB = (r"(?:set|changed?|lower(?:ed)?|raised?|increased?|decreased?|reduced?|switch(?:ed)?)")
+#: Words that follow "to" in prose and are never the value of a setting.
+_NOT_A_VALUE = frozenset({"the", "a", "an", "its", "their", "this", "that", "each", "every", "it"})
+
+
+def _setting_pattern(key: str) -> "re.Pattern[str]":
+    name = r"[_ \-]".join(re.escape(w) for w in key.split("_") if w) or re.escape(key)
+    return re.compile(
+        r"(?P<setprefix>\bset\s+(?:the\s+)?)?(?P<tick_key>`)?(?<![A-Za-z0-9_])(?P<key>" + name
+        + r")(?![A-Za-z0-9_])`?(?:\s*(?P<assign>[=:])\s*|\s+(?P<verb>" + _SET_VERB
+        + r"\s+)?(?P<from>from\s+" + _QUOTED_OR_BARE + r"\s+)?(?:to|of|at)\s+(?:(?:the|a|an)\s+)?"
+        + r"|(?P<space>\s+))" + _SETTING_VALUE, re.IGNORECASE)
+
+
+def _coerce_setting(raw: str, approved: Any, spec: "Mapping[str, Any]") -> Any:
+    """``raw`` as a value of the setting whose approved value is ``approved`` and whose schema is
+    ``spec``; ``_ABSENT`` when it cannot be one."""
+    kind = spec.get("type") if isinstance(spec.get("type"), str) else ""
+    if isinstance(approved, bool) or kind == "boolean":
+        low = raw.lower()
+        return True if low in ("true", "yes", "on") else False if low in ("false", "no", "off") else _ABSENT
+    if _is_number(approved) or kind in ("number", "integer"):
+        try:
+            value = float(raw)
+        except ValueError:
+            return _ABSENT
+        if not math.isfinite(value):
+            return _ABSENT
+        if value == int(value) and (kind == "integer" or isinstance(approved, int)):
+            return int(value)
+        return _ABSENT if kind == "integer" else value
+    if isinstance(approved, (list, dict)) or kind in ("array", "object"):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return _ABSENT
+        return value if isinstance(value, (list, dict)) else _ABSENT
+    if raw.lower() in _NOT_A_VALUE:
+        return _ABSENT
+    enum = spec.get("enum")
+    if isinstance(enum, list) and enum:
+        return next((e for e in enum if isinstance(e, str) and e.lower() == raw.lower()), _ABSENT)
+    return raw
+
+
+def chosen_settings(text: str, settings: "Mapping[str, Any]",
+                    schema: "Mapping[str, Any] | None" = None) -> "dict[str, Any]":
+    """``{setting: value}``: the settings of ``settings`` (a step's approved ones) that ``text``, an
+    alternative the researcher chose at a decision point, gives a new value.
+
+    Read only where the words state the value: ``group_key=majorclass``, ``group_key: majorclass``,
+    ``group_key set to majorclass``, ``set species to mouse``, ``change group_key from celltype to
+    majorclass``. "<setting> to/of/at <value>" alone counts for a setting written as an identifier
+    (``group_key``, or in backticks) or a number ("lower the resolution to 0.5"), not for a plain
+    word followed by a word ("the raw layer to recompute ..." sets no layer); "<setting> <value>"
+    with no word between them only for an identifier and a number ("max_pct_mt 25"). The value must fit the
+    approved value's type and the tool's schema (``schema``: its JSON schema, whose ``enum`` it must
+    be in). A setting the text gives two different new values is left alone, as is one it gives the
+    approved value. Deterministic: a value the words do not state is never guessed."""
+    props = (schema or {}).get("properties") if isinstance(schema, Mapping) else None
+    props = props if isinstance(props, Mapping) else {}
+    out: dict[str, Any] = {}
+    for key, approved in (settings or {}).items():
+        spec = props.get(key) if isinstance(props.get(key), Mapping) else {}
+        found: list[Any] = []
+        for m in _setting_pattern(str(key)).finditer(text or ""):
+            quoted = m.group("tick") or m.group("dq") or m.group("sq")
+            raw = (quoted if quoted is not None else m.group("bare").rstrip(".-/+")).strip()
+            if not raw:
+                continue
+            explicit = any(m.group(g) for g in ("assign", "verb", "setprefix", "from"))
+            identifier = bool(m.group("tick_key")) or bool(re.search(r"[_-]", m.group("key")))
+            value = _coerce_setting(raw, approved, spec)
+            if value is _ABSENT:
+                continue
+            if m.group("space") is not None:
+                # "max_pct_mt 25": a number right after a setting written as an identifier.
+                if not (identifier and _is_number(value)):
+                    continue
+            elif not (explicit or identifier or _is_number(value) or isinstance(value, bool)):
+                continue
+            if _same_value(value, approved):
+                continue
+            if all(not _same_value(value, seen) for seen in found):
+                found.append(value)
+        if len(found) == 1:
+            out[key] = found[0]
+    return out
+
+
 # --- reading a finished run back against the approved plan --------------------------------------------
 
 def provider_changed(approved: Mapping[str, Any], used: Any) -> bool:
@@ -1141,13 +1235,18 @@ def provider_changed(approved: Mapping[str, Any], used: Any) -> bool:
 
 def check_adherence(doc: PlanDoc, executed: "list[dict[str, Any]]",
                     approved_additions: "Iterable[str]" = (),
-                    per_call: "Mapping[str, Iterable[str]] | None" = None) -> "dict[str, Any]":
+                    per_call: "Mapping[str, Iterable[str]] | None" = None,
+                    decided: "Mapping[str, Mapping[str, Any]] | None" = None) -> "dict[str, Any]":
     """What the run did with each approved step.
 
     ``executed`` is the run's rounds in order: ``{"step": text, "accepted": bool, "calls":
     [{"tool", "args", "ok"}]}``. ``per_call`` (``{step id: settings}``) names a step's settings that
     were not applied to every call, because each call sets them for its own libraries: they are
-    listed on the step's row (``per_call``), not compared. Each approved step gets one status:
+    listed on the step's row (``per_call``), not compared. ``decided`` (``{step id: {setting:
+    value}}``) holds the settings the researcher changed by choosing an alternative at the step's
+    decision point: a call that used the chosen value, or the approved one, used a value the
+    researcher approved, and the change is listed on the row (``decided``: param, approved, chosen),
+    as their decision, not as a difference. Each approved step gets one status:
 
     * ``as_planned``       — it ran, its tool was called and every approved setting was used
     * ``not_run``          — no round executed it (pruned, skipped, or the run stopped first)
@@ -1197,14 +1296,20 @@ def check_adherence(doc: PlanDoc, executed: "list[dict[str, Any]]",
                 continue
             differ: list[dict[str, Any]] = []
             own = set((per_call or {}).get(step.id, ()))
+            chosen = dict((decided or {}).get(step.id) or {})
             for key, approved in step.settings.items():
                 if key in own:
                     row.setdefault("per_call", {})[key] = approved
                     continue
                 used = [(c.get("args") or {}).get(key, _ABSENT) for c in good]
-                if not any(u is not _ABSENT and _same_value(u, approved) for u in used):
+                allowed = [approved]
+                if key in chosen:
+                    row.setdefault("decided", []).append(
+                        {"param": key, "approved": approved, "chosen": chosen[key]})
+                    allowed = [chosen[key], approved]
+                if not any(u is not _ABSENT and any(_same_value(u, a) for a in allowed) for u in used):
                     seen = next((u for u in used if u is not _ABSENT), None)
-                    differ.append({"param": key, "approved": approved, "used": seen})
+                    differ.append({"param": key, "approved": allowed[0], "used": seen})
             if differ:
                 row["status"] = "settings_differ"
                 row["detail"] = differ
@@ -1253,6 +1358,10 @@ def describe_status(row: "Mapping[str, Any]") -> str:
             f"{d['param']}: approved {d['approved']!r}, used {d['used']!r}" for d in detail) + ")"
     elif row.get("status") == "tool_not_called" and detail:
         words += " (called: " + ", ".join(f"`{t}`" for t in detail) + ")"
+    if row.get("decided"):
+        words += "; changed by the researcher at a decision point (" + "; ".join(
+            f"{d['param']}: approved {d['approved']!r}, chosen {d['chosen']!r}"
+            for d in row["decided"]) + ")"
     for key, label in (("unused_planned_tools", "unused planned tools"),
                        ("failed_optional_tools", "failed optional tools")):
         if row.get(key):

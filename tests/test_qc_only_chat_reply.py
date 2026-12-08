@@ -328,3 +328,44 @@ def test_an_analysis_with_no_report_asked_for_answers_in_the_chat(tmp_path, monk
     assert not any("Report ready" in s for s in said)
     target = gw_app._followup_target(conn, req)
     assert target is not None and target[0] == conn.last_run_by_conversation["conv-1"]
+
+
+@pytest.mark.parametrize("question,extra,report", [
+    ("Only run CellQC quality control on this folder, no report needed.", [], False),
+    ("Do only cellqc quality controll part and generate the report and result to me", [], True),
+    ("Cluster these cells; no report needed.", [{"tool": "mcp_run_clustering", "ok": True,
+                                                  "result": {"status": "ok"}}], False),
+])
+def test_the_saved_result_dataset_is_named_and_no_answer_shows_a_server_path(
+        tmp_path, monkeypatch, question, extra, report):
+    """Runs 075f0b9c0e0b and 82f367507170 (issue 37): report.md said the processed dataset was "saved
+    in your data (`/data/aiscientist/data/users/<account>/datasets/<uuid>/original/<name>`)". The run
+    saves its results before the write-up, so every report and QC reply named that folder."""
+    data_root = tmp_path / "data"
+    monkeypatch.setenv("AISCIENTIST_DATA_ROOT", str(data_root))
+    name = "Sample2_Ddx41.processed.20261117-1200.r1.h5ad"
+    saved = data_root / "users" / "tester" / "datasets" / "3f2c9a1e-5b7d-4c8e-9f0a-1b2c3d4e5f60" / "original" / name
+
+    async def exported_and_saved(conn, run_id, *_a):
+        data = conn.workspace / run_id / "artifacts" / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "result_dataset.json").write_text(json.dumps({
+            "name": name, "path": str(saved), "saved_to": str(saved), "location": "gateway",
+            "n_cells": 14553, "n_genes": 33696}), encoding="utf-8")
+
+    monkeypatch.setattr(gw_app, "_export_result_dataset", exported_and_saved)
+    answer = _WRITTEN + f"\nThe processed matrix is `{saved}`.\n"
+    _, _, payloads, art, rendered = _run(tmp_path, monkeypatch, question, answer, extra_steps=extra)
+
+    reply = _reply(payloads)
+    shown = {"chat": reply, **{f"report/{p.name}": p.read_text(encoding="utf-8")
+                               for p in (art / "report").glob("*.md")}}
+    shown.update({f"rendered {i}": md for i, md in enumerate(rendered)})
+    assert ("report/report.md" in shown) == report and ("report/summary.md" in shown) != report
+    for where, text in shown.items():
+        assert str(data_root) not in text and "/datasets/" not in text, where
+    if not extra:       # a QC run: the reply, and the written report, say where the dataset is
+        for text in [reply, *rendered]:
+            assert f"saved in your data as `{name}`, listed in Files → Datasets" in text
+    if report or extra:     # what the model wrote keeps the file's name
+        assert f"`…/{name}`" in (rendered[0] if report else reply)

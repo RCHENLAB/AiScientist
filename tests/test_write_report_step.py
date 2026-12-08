@@ -60,6 +60,52 @@ def test_no_report_asked_for_drops_the_models_own_report_step():
     assert {"type": "steps_pruned", "reason": "report_not_asked", "dropped": [DRAFTED]} in seen
 
 
+# Production run c0af3bcbf693 (2026-12-07): asked for "a report of the results as PDF and Word", the
+# planner wrote this step and named no tool. The plan kept it beside the write_report step, and with
+# model-written code off the plan card said "Not available: Written report" although the report was
+# written, and the run was recorded as a skill request.
+UNNAMED = ("**Written report** — Produce the PDF and DOCX report of the annotation, the clustering "
+           "and marker results, and the cell-type calls, drawn from the accepted results of the "
+           "steps above.")
+
+
+def test_a_report_step_that_names_no_tool_is_the_report_step():
+    assert rl._is_unnamed_report_step(UNNAMED)
+    assert rl._is_unnamed_report_step("**Final report**")
+    assert rl._is_unnamed_report_step("**Report generation (PDF and DOCX)** — Compile the results.")
+    assert not rl._is_unnamed_report_step(
+        "**Report the tables** — Parse the generated DE tables and report the exact tabular output.")
+    assert not rl._is_unnamed_report_step(QC)
+    assert not rl._is_unnamed_report_step(REPORT_STEP)            # it names its tool
+    assert not rl._is_unnamed_report_step("**Write-up** — Summarise the QC table in the chat.")
+    assert not rl._is_unnamed_report_step(
+        "**Marker genes** — Find the markers of each cluster; the report names the clusters.")
+
+
+def test_the_models_own_report_step_becomes_the_plans_report_step():
+    seen, emit = _events()
+    ask = "Annotate the cell types. Write a report of the results as PDF and Word (DOCX)."
+    plan = _lab()._ensure_report_step([QC, UNNAMED], ask, emit=emit)
+    assert plan == [QC, REPORT_STEP]
+    plan = _lab()._ensure_report_step([QC, UNNAMED, DRAFTED], ask, emit=emit)
+    assert plan == [QC, DRAFTED]
+    plan = _lab()._ensure_report_step([QC, UNNAMED], "do the cell qc", emit=emit)
+    assert plan == [QC]
+    assert {"type": "steps_pruned", "reason": "report_not_asked", "dropped": [UNNAMED]} in seen
+
+
+def test_the_code_gate_holds_no_report_step(monkeypatch):
+    from aiscientist.agents.research_lab import code_gate
+    monkeypatch.setenv("AISCIENTIST_MODEL_WRITTEN_CODE", "0")
+    lab = _lab()
+    ask = "Annotate the cell types. Write a report of the results as PDF and Word (DOCX)."
+    seen, emit = _events()
+    plan = lab._ensure_report_step([QC, UNNAMED], ask, emit=emit)
+    assert code_gate.hold_code_steps(lab, plan, emit, source="draft", redrafted=True) == plan
+    assert not getattr(lab, "_unavailable", None)
+    assert ResearchLab._keep_report_step(plan, [QC, UNNAMED]) == plan
+
+
 def test_a_report_asked_for_puts_one_report_step_last():
     seen, emit = _events()
     lab = _lab()

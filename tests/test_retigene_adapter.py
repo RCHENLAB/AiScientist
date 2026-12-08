@@ -227,6 +227,18 @@ def test_adapter_environment_for_a_curation(monkeypatch):
     assert "max_cost_usd" not in p.arguments and "RETIGENE_PRICE_IN=0.0" in p.setup
 
 
+@pytest.mark.parametrize("asked, sent", [(0, 1.25), (0.0, 1.25), (-3, 1.25), ("lots", 1.25), (None, 1.25),
+                                          (0.5, 0.5), ("0.75", 0.75), (5, 1.25)])
+def test_a_curation_on_a_priced_key_always_carries_a_cap(monkeypatch, asked, sent):
+    """Issue 179: the plan's max_cost_usd 0 reached the server, which reads 0 as "no limit", so its own
+    cost check never stopped the curation. On a priced key the call always carries a positive cap."""
+    monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
+    b = mcp_model_relay.Binding(complete=None, model="claude-haiku-5-5", metered=True, rates=(0.1, 0.5), cap=1.25)
+    executor = type("E", (), {"model_relay": FakeRelay(b)})()
+    args = {"question": "q"} if asked is None else {"question": "q", "max_cost_usd": asked}
+    assert adapter().prepare(args, executor, tool="submit_curation").arguments["max_cost_usd"] == sent
+
+
 def test_adapter_clamps_and_refusals(monkeypatch):
     monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
     a, executor = adapter(), object()

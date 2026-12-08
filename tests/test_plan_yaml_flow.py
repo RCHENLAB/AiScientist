@@ -495,3 +495,102 @@ def test_a_redraft_after_a_hand_edit_is_told_to_keep_it():
     redraft = [p for s, p in prompts if "Principal Investigator" in s and "did not object to" in p][-1]
     assert "edited the plan by hand; keep these changes: set resolution to 1.2 in step 2" in redraft
     assert "make the clustering more thorough" in redraft
+
+
+# --- the researcher's choice at a failed step's decision point -------------------------------------------
+
+RERUN = "Re-run mcp_run_clustering with resolution set to 1.2"
+
+
+def _failing_lab(calls: list, counts: dict, briefs: list) -> ResearchLab:
+    """A planner='dag' lab whose Critic accepts the clustering step only once it ran at resolution
+    1.2, so the approved 0.5 fails and the step's decision point offers :data:`RERUN`. The Scientist
+    sends 0.5 every time (``_scientist_chat``): only the pinned value can change what runs."""
+    base = _complete(counts)
+
+    def complete(messages):
+        system = instruction(messages)
+        if "dependency DAG" in system:
+            return json.dumps([{"id": "s1", "depends_on": []}, {"id": "s2", "depends_on": ["s1"]}])
+        if "A single step in a research plan FAILED" in system:
+            counts.setdefault("alternatives", []).append(messages[-1]["content"])
+            return json.dumps([RERUN, "Reuse the existing labels with `mcp_run_clustering`"])
+        if "rigorous scientific Critic" in system:
+            name, args = calls[-1] if calls else ("", {})
+            ok = name != "mcp_run_clustering" or args.get("resolution") == 1.2
+            return json.dumps({"verdict": "accept" if ok else "revise", "score": 0.9 if ok else 0.1,
+                               "critique": "ok" if ok else "rods and cones fall in one cluster"})
+        return base(messages)
+
+    def chat(messages, tools):
+        if not any(m.get("role") == "tool" for m in messages):
+            briefs.append(next(m["content"] for m in messages if m.get("role") == "user"))
+        return _scientist_chat(messages, tools)
+
+    return ResearchLab(HarnessContext(decisions={}, tunnel_port=1, model="m"),
+                       LabConfig(plan_yaml=True, plan_review=False, auto_select_skill=False, mode="single",
+                                 planner="dag", max_revisions=0),
+                       complete_fn=complete, scientist=ResearchHarness(catalog=_catalog(calls), chat_fn=chat))
+
+
+def _clusterings(calls):
+    return [args.get("resolution") for name, args in calls if name == "mcp_run_clustering"]
+
+
+def test_an_alternative_the_researcher_picks_changes_the_setting_it_names_for_that_step():
+    """Staging run ce35b698a323: the researcher picked "Re-run mcp_run_pseudobulk_de with group_key
+    set to majorclass" and the call still went out with the approved group_key=celltype, because the
+    plan's settings are applied whatever the model sends. The researcher's pick is a decision about
+    the approved value: it replaces it for the retried step, and the read-back records it as theirs."""
+    calls: list = []
+    counts: dict = {}
+    briefs: list = []
+    events: list = []
+    asked = []
+
+    def pick(fork):
+        asked.append(list(fork.options))
+        return {"action": "proceed", "choice": RERUN}
+
+    result = _failing_lab(calls, counts, briefs).run(
+        "Cluster the cells", events.append, lambda *_a: {"action": "approve"}, decision_review=pick)
+
+    assert asked and asked[0][0] == RERUN
+    assert "resolution=0.5" in counts["alternatives"][0] and "`name=value`" in counts["alternatives"][0]
+    assert _clusterings(calls) == [0.5, 1.2], "the retry runs the value the researcher chose"
+    decided = _of(events, "plan_setting_decided")
+    assert [(d["tool"], d["changed"]) for d in decided] == [
+        ("mcp_run_clustering", [{"param": "resolution", "approved": 0.5, "chosen": 1.2}])]
+    enforced = _of(events, "plan_setting_enforced")[-1]
+    assert enforced["overrode"] == [{"param": "resolution", "approved": 1.2, "model": 0.5}]
+    assert "the researcher chose at the decision point to change resolution from 0.5 to 1.2" in briefs[-1]
+    assert "the researcher chose" not in briefs[0], "the first attempt ran as approved"
+    row = _of(events, "plan_adherence")[-1]["steps"][1]
+    assert row["status"] == "as_planned"
+    assert row["decided"] == [{"param": "resolution", "approved": 0.5, "chosen": 1.2}]
+    assert result.rounds[-1].verdict.verdict == "accept"
+
+
+@pytest.mark.parametrize("review", [None, lambda _fork: {"action": "proceed", "timed_out": True}],
+                         ids=["headless", "timed_out"])
+def test_an_alternative_the_agent_applies_itself_changes_no_approved_setting(review):
+    """Nobody chose: the agent self-heals with its top alternative, as guidance, and the approved
+    value still runs. Changing an approved value is the researcher's decision."""
+    calls: list = []
+    counts: dict = {}
+    events: list = []
+    _failing_lab(calls, counts, []).run(
+        "Cluster the cells", events.append, lambda *_a: {"action": "approve"}, decision_review=review)
+    assert set(_clusterings(calls)) == {0.5} and len(_clusterings(calls)) > 1
+    assert _of(events, "step_retry") and not _of(events, "plan_setting_decided")
+    assert "decided" not in _of(events, "plan_adherence")[-1]["steps"][1]
+
+
+def test_a_choice_that_names_another_tool_leaves_this_steps_settings_alone():
+    calls: list = []
+    events: list = []
+    choice = "Run mcp_run_scanpy_qc again with resolution set to 1.2"
+    _failing_lab(calls, {}, []).run(
+        "Cluster the cells", events.append, lambda *_a: {"action": "approve"},
+        decision_review=lambda _fork: {"action": "proceed", "choice": choice})
+    assert set(_clusterings(calls)) == {0.5} and not _of(events, "plan_setting_decided")

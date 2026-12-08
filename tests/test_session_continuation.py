@@ -198,15 +198,64 @@ def test_adopting_the_same_dataset_again_is_ok_and_rewrites_nothing(tmp_path, li
 
 def test_reexport_preserves_the_source_run_chain(tmp_path, libs):
     """Native DE/QC consumption is tested in MCP; platform export still owns provenance."""
+    import os
     from aiscientist.tools._lib.result_dataset import adopt, export
 
     src = _handed_on(tmp_path, libs)
     ws = tmp_path / "run2"
     assert adopt(ws, src)["status"] == "ok"
+    # The run's own step rewrote the clustering (a minute later, as a step would).
+    clustered = ws / "work" / "adata_clustered.h5ad"
+    data = libs.ad.read_h5ad(clustered)
+    data.obs["leiden_r1"] = data.obs["leiden"]
+    data.write_h5ad(clustered)
+    later = clustered.stat().st_mtime + 60
+    os.utime(clustered, (later, later))
     again = export(ws, "Sample1_WT.processed.20261012-1100.run2.h5ad", {"run_id": "run2"})
     assert again["status"] == "ok"
     out = libs.ad.read_h5ad(ws / "result" / "Sample1_WT.processed.20261012-1100.run2.h5ad")
     assert list(out.uns["aiscientist"]["builds_on"]) == ["run1"] and out.raw is None
+
+
+def test_a_run_that_changed_nothing_in_the_dataset_it_started_from_hands_nothing_on(tmp_path, libs):
+    """RCHENLAB/AiScientist issue 179: a run that only inspected the processed dataset it started
+    from and drew a schematic exported a 145 MB copy of it to the user's data."""
+    import os
+    from aiscientist.tools._lib.result_dataset import adopt, adopted_unchanged, export
+
+    src = _handed_on(tmp_path, libs)
+    ws = tmp_path / "run2"
+    assert adopt(ws, src)["status"] == "ok"
+    assert adopted_unchanged(ws) == src.name
+    out = export(ws, "Sample1_WT.processed.20261012-1100.run2.h5ad", {"run_id": "run2"})
+    assert out == {"status": "skipped", "reason_code": "adopted_unchanged",
+                   "reason": f"the run changed nothing in the processed dataset it started from ({src.name})"}
+    assert not (ws / "result").exists()
+
+    # A checkpoint of the run's own, or one rewritten, is something new: the export goes on.
+    scored = ws / "work" / "adata_scored_isg.h5ad"
+    scored.write_bytes((ws / "work" / "adata_clustered.h5ad").read_bytes())
+    assert adopted_unchanged(ws) == ""
+    scored.unlink()
+    qc = ws / "work" / "adata_qc.h5ad"
+    later = qc.stat().st_mtime + 60
+    os.utime(qc, (later, later))
+    assert adopted_unchanged(ws) == ""
+
+
+@pytest.mark.parametrize("record, stamps, expected", [
+    ({"adopted": {"from": "a.h5ad"}, "stamps": {"adata_qc.h5ad": [10, 5]}}, {"adata_qc.h5ad": ["10", "5"]}, "a.h5ad"),
+    ({"adopted": {"from": "a.h5ad"}, "stamps": {"adata_qc.h5ad": [10, 5]}}, {"adata_qc.h5ad": [11, 5]}, ""),
+    ({"adopted": {"from": "a.h5ad"}, "stamps": {"adata_qc.h5ad": [10, 5]}},
+     {"adata_qc.h5ad": [10, 5], "adata_de.h5ad": [3, 9]}, ""),
+    ({"adopted": {"from": "a.h5ad"}}, {"adata_qc.h5ad": [10, 5]}, ""),          # a record from before
+    ({"adopted": {"from": "a.h5ad"}, "stamps": {}}, {}, ""),
+    (None, {"adata_qc.h5ad": [10, 5]}, ""),
+    ({"adopted": {"from": "a.h5ad"}, "stamps": {"adata_qc.h5ad": ["x", 5]}}, {"adata_qc.h5ad": [10, 5]}, ""),
+])
+def test_unchanged_adoption_compares_names_sizes_and_times(record, stamps, expected):
+    from aiscientist.tools._lib.result_dataset import unchanged_adoption
+    assert unchanged_adoption(record, stamps) == expected
 
 
 # --- the gateway: what the conversation already did ---------------------------------------------------
@@ -324,6 +373,7 @@ def test_a_continuing_run_starts_from_the_earlier_runs_dataset(tmp_path, libs, m
         def __init__(self, ctx, config, **_k):
             seen.update(config=config, profile=dict(ctx.decisions.get("dataset_result") or {}),
                         checkpoints=sorted(p.name for p in (ctx.workspace / "work").glob("*.h5ad")))
+            self.work = ctx.workspace / "work"
             self.guidance, self.protocols, self.self_sourced = None, [], ""
             self.execution_profile = {}
             self.later = ["Run pathway enrichment on the markers."]
@@ -334,6 +384,10 @@ def test_a_continuing_run_starts_from_the_earlier_runs_dataset(tmp_path, libs, m
 
         def run(self, question, on_event=None, plan_review=None, **_kw):
             step = "**Annotation** — Label the clusters with `run_marker_annotation`."
+            # The annotation writes its checkpoint, which the run then hands on.
+            data = libs.ad.read_h5ad(self.work / "adata_clustered.h5ad")
+            data.obs["cell_type"] = data.obs["leiden"].map({"0": "Rod", "1": "Cone", "2": "MG"}).astype(str)
+            data.write_h5ad(self.work / "adata_annotated.h5ad")
             rnd = LabRound(1, 0, step, "Scientist", {"final_answer": "Three cell types.", "evidence": []},
                            CriticVerdict("accept", 0.9, ""))
             return LabResult(question, [step], [rnd], True, 1, "Three cell types were assigned.")

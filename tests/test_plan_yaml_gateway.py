@@ -128,6 +128,20 @@ def test_a_clean_plan_check_is_one_line():
     assert len(payloads) == 1 and payloads[0]["level"] == "info"
 
 
+def test_a_setting_the_researcher_changed_at_a_decision_point_is_shown_as_their_choice():
+    text = _text({"type": "plan_setting_decided", "tool": "mcp_run_pseudobulk_de", "step": "DE",
+                  "changed": [{"param": "group_key", "approved": "celltype", "chosen": "majorclass"}]})
+    assert "group_key = 'majorclass', from your choice at the decision point" in text
+    assert "replaces the approved 'celltype'" in text
+    payloads = gw_app._lab_event_to_chat({"type": "plan_adherence", "as_planned": 1, "total": 1, "ok": True,
+                                          "unplanned": [], "added": [], "steps": [
+        {"step": 1, "title": "DE", "status": "as_planned",
+         "decided": [{"param": "group_key", "approved": "celltype", "chosen": "majorclass"}]}]})
+    assert len(payloads) == 1 and payloads[0]["level"] == "info", "the researcher's decision is no warning"
+    assert "changed by the researcher at a decision point (group_key: approved 'celltype', chosen " \
+           "'majorclass')" in payloads[0]["text"]
+
+
 def test_an_enforced_setting_is_shown_with_both_values():
     text = _text({"type": "plan_setting_enforced", "tool": "run_clustering",
                   "overrode": [{"param": "resolution", "approved": 1.2, "model": 0.5}]})

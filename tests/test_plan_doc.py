@@ -24,6 +24,7 @@ from aiscientist.agents.plan_doc import (  # noqa: E402
     call_settings,
     check_adherence,
     check_plan,
+    chosen_settings,
     parse_plan_ops,
     parse_plan_yaml,
     pin_args,
@@ -367,6 +368,79 @@ def test_filling_in_an_argument_the_model_left_out_is_not_an_override():
     args, overrode = pin_args({}, {"resolution": 1.0})
     assert args == {"resolution": 1.0} and overrode == []
     assert pin_args({"resolution": 1}, {"resolution": 1.0})[1] == [], "1 and 1.0 are the same setting"
+
+
+# --- a setting the researcher changes by choosing an alternative at a decision point -------------------
+
+DE_SETTINGS = {"group_key": "celltype", "sample_key": "donor", "min_cells": 10}
+
+
+@pytest.mark.parametrize("text, chosen", [
+    # Staging run ce35b698a323: the researcher's pick, word for word.
+    ("Re-run mcp_run_pseudobulk_de with group_key set to majorclass", {"group_key": "majorclass"}),
+    ("Re-run `mcp_run_pseudobulk_de` with `group_key=majorclass`", {"group_key": "majorclass"}),
+    ('Re-run with group_key="majorclass" and min_cells=5', {"group_key": "majorclass", "min_cells": 5}),
+    ("Change group_key from celltype to majorclass", {"group_key": "majorclass"}),
+    ("Use group_key: majorclass", {"group_key": "majorclass"}),
+    ("Lower min_cells to 3.", {"min_cells": 3}),
+    ("Re-run with min_cells 5", {"min_cells": 5}),
+])
+def test_a_chosen_alternative_gives_the_setting_it_names_a_new_value(text, chosen):
+    assert chosen_settings(text, DE_SETTINGS) == chosen
+
+
+@pytest.mark.parametrize("text", [
+    "Use majorclass for the grouping",          # the setting is not named
+    "Re-run with group_key majorclass",          # no word says it is the value
+    "Re-run with group_key=celltype",            # the approved value is no change
+    "Use group_key=majorclass or group_key=subclass",   # two values: which one is not told
+    "Fit one donor-level DESeq2 model using an R script",
+    "Re-run with min_cells set to many",         # not a number
+])
+def test_words_that_do_not_state_a_new_value_change_nothing(text):
+    assert chosen_settings(text, DE_SETTINGS) == {}
+
+
+def test_a_plain_word_setting_needs_a_number_or_set_and_a_value_its_schema_allows():
+    settings = {"resolution": 1.0, "layer": "counts", "species": "human"}
+    schema = {"properties": {"species": {"type": "string", "enum": ["human", "mouse", "auto"]}}}
+    assert chosen_settings("Lower the Leiden resolution to 0.5", settings, schema) == {"resolution": 0.5}
+    assert chosen_settings("Use a resolution of 0.8", settings, schema) == {"resolution": 0.8}
+    assert chosen_settings("Set species to mouse", settings, schema) == {"species": "mouse"}
+    assert chosen_settings("Set the layer to raw", settings, schema) == {"layer": "raw"}
+    # Prose, not a setting: "layer to recompute", "resolution to avoid"; and a value not in the enum.
+    assert chosen_settings("Use the raw layer to recompute the scores", settings, schema) == {}
+    assert chosen_settings("Raise the resolution to avoid merged clusters", settings, schema) == {}
+    assert chosen_settings("Set species to zebrafish", settings, schema) == {}
+    assert chosen_settings("Set n_pcs to 50", settings, schema) == {}, "only an approved setting changes"
+
+
+def test_a_setting_the_researcher_changed_at_a_decision_point_is_their_decision_not_a_difference():
+    doc = _doc({"resolution": 0.5})
+    executed = [
+        {"step": QC, "accepted": True, "calls": [_call("mcp_run_scanpy_qc", min_genes=200)]},
+        {"step": CLUSTER, "accepted": False, "calls": [_call("mcp_run_clustering", resolution=0.5)]},
+        {"step": CLUSTER, "accepted": True, "calls": [_call("mcp_run_clustering", resolution=1.2)]},
+        {"step": SUMMARY, "accepted": True, "calls": [_call("finish")]},
+    ]
+    assert check_adherence(doc, executed)["steps"][1]["status"] == "as_planned", \
+        "a call with the approved value succeeded"
+    only_chosen = [executed[0], executed[2], executed[3]]
+    assert check_adherence(doc, only_chosen)["steps"][1]["status"] == "settings_differ"
+
+    report = check_adherence(doc, only_chosen, decided={"s2": {"resolution": 1.2}})
+    row = report["steps"][1]
+    assert row["status"] == "as_planned" and report["ok"] is True
+    assert row["decided"] == [{"param": "resolution", "approved": 0.5, "chosen": 1.2}]
+    assert "changed by the researcher at a decision point (resolution: approved 0.5, chosen 1.2)" \
+        in adherence_markdown(report)
+
+    # A value neither approved nor chosen is still a difference.
+    other = [executed[0], {"step": CLUSTER, "accepted": True, "calls": [_call("mcp_run_clustering",
+                                                                              resolution=2.0)]}]
+    row = check_adherence(doc, other, decided={"s2": {"resolution": 1.2}})["steps"][1]
+    assert row["status"] == "settings_differ"
+    assert row["detail"] == [{"param": "resolution", "approved": 1.2, "used": 2.0}]
 
 
 # --- the finished run, read back against the approved plan -------------------------------------------------

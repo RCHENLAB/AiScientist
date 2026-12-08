@@ -79,6 +79,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # ... and the next run of the conversation starts from (written back as its checkpoints)
     "ADOPT_RESULT_DATASET": ("aiscientist.tools.worker_cli", "ADOPT_RESULT_DATASET"),
     "adopt_result_dataset": ("aiscientist.tools._lib.result_dataset", "adopt"),
+    # ... and whether a run that adopted one changed nothing in it (then nothing is handed on)
+    "RESULT_DATASET_ADOPTION_RECORD": ("aiscientist.tools._lib.result_dataset", "ADOPTION_RECORD"),
+    "adoption_unchanged": ("aiscientist.tools._lib.result_dataset", "unchanged_adoption"),
     "resolve_run_dependency": ("aiscientist.tools.run_deps", "resolve"),
     "DEPS_DIRNAME": ("aiscientist.tools.run_deps", "DEPS_DIRNAME"),
     "SITECUSTOMIZE": ("aiscientist.tools.run_deps", "SITECUSTOMIZE"),

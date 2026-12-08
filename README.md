@@ -1,5 +1,8 @@
 # AiScientist
 
+> **New to AiScientist? Start with the [user guide](docs/user_guide/README.md) ([中文](docs/user_guide/README.zh-CN.md)):**
+> every screen of the website, step by step, with screenshots.
+
 AiScientist is a web research agent for biomedical data: single-cell RNA-seq, VCFs and clinical
 phenotypes. A researcher adds a dataset and asks a question in plain language. LLM roles then work
 as a small lab: the PI drafts a plan, the researcher reviews it, the Scientist runs each step with
@@ -11,9 +14,6 @@ itself runs only where the deployment turns it on (`AISCIENTIST_MODEL_WRITTEN_CO
 It is built for the UCI vision research lab and runs at <https://AiScientist.eye.som.uci.edu>. The
 site is open on the public internet. An account is registered with a `@uci.edu` email or created
 by an admin, and a run needs the user's own UCI HPC3 account.
-
-New to the site? The [user guide](docs/user_guide/README.md) ([中文](docs/user_guide/README.zh-CN.md))
-walks through every screen, step by step, with screenshots.
 
 ## How it works
 

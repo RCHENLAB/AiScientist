@@ -459,6 +459,74 @@ def test_a_retry_after_the_critic_is_never_a_code_alternative(library):
     assert options == ["Re-run `mcp_run_scanpy_qc` with max_pct_mt 25"]
 
 
+# Staging run ce35b698a323 (v0.4.26rc4, female-vs-male pseudobulk DE), the alternatives offered after
+# the DE step failed. Only the first names a tool; the next two need code only the AI could write.
+DE = "**Female vs male DE** — Compare female with male donors with `mcp_run_pseudobulk_de` by `celltype`."
+DE_RERUN = "Re-run mcp_run_pseudobulk_de with group_key set to majorclass"
+DE_R_SCRIPT = ("Fit one donor-level DESeq2 model with sex as the contrast, using an R script written "
+               "under a new name")
+DE_COUNT = "Count donors per sex in the subset, writing that subset to a new file under AISCIENTIST_WORK"
+
+
+def test_an_alternative_that_names_no_tool_is_not_offered():
+    """The gate's rule for a plan step, applied to an alternative: one that names no tool, or a
+    withheld one, needs model-written code. A tool written bare, by its catalog or its scientific
+    name, is still a tool; the option is returned as it was written."""
+    options = [DE_RERUN, DE_R_SCRIPT, DE_COUNT, "Re-run run_pseudobulk_de with min_cells=5",
+               "Recompute the table yourself with run_code", "Lower the resolution to 0.5"]
+    assert code_gate.drop_code_alternatives(options) == [DE_RERUN, "Re-run run_pseudobulk_de with min_cells=5"]
+    assert code_gate.drop_code_alternatives(["Re-run `mcp_run_pseudobulk_de` with `group_key=majorclass`"]) \
+        == ["Re-run `mcp_run_pseudobulk_de` with `group_key=majorclass`"]
+
+
+def test_with_the_switch_on_every_alternative_is_offered(code_on):
+    options = [DE_RERUN, DE_R_SCRIPT, DE_COUNT, "Recompute the table yourself with run_code"]
+    assert code_gate.drop_code_alternatives(options) == options
+
+
+def test_the_failed_steps_decision_point_offers_only_what_can_run(library):
+    """The decision card of staging run ce35b698a323, with model-written code off: the R script and
+    the hand-written file are not offered; the tool-only alternative, Skip and Abort are. (The
+    console adds "Let the agent decide" to every decision card, whatever its options.) The
+    alternatives prompt asks for the tool by name, so the options are ones that can run."""
+    prompts = []
+
+    def alternatives(system, messages):
+        if "A single step in a research plan FAILED" not in system:
+            return None
+        prompts.append(messages[-1]["content"])
+        return json.dumps([DE_RERUN, DE_R_SCRIPT, DE_COUNT])
+
+    lab, *_ = _lab([DE], extra=alternatives)
+    from aiscientist.agents.dag import TaskNode
+    seen = {}
+
+    def review(fork):
+        seen["options"] = list(fork.options)
+        return {"action": "proceed", "choice": "Skip this step"}
+
+    action = lab._failure_decision("q", TaskNode(id="n1", goal=DE), "no result", [], review, lambda e: None)
+    assert seen["options"] == [DE_RERUN, "Skip this step", rl.ABORT_RUN_OPTION]
+    assert action == ("skip", "")
+    assert "runs no code the AI writes" in prompts[0] and "name, in backticks, the tool" in prompts[0]
+
+
+def test_with_the_switch_on_the_alternatives_prompt_does_not_restrict_them(code_on, library):
+    prompts = []
+
+    def alternatives(system, messages):
+        if "A single step in a research plan FAILED" not in system:
+            return None
+        prompts.append(messages[-1]["content"])
+        return json.dumps([DE_RERUN, DE_R_SCRIPT])
+
+    lab, *_ = _lab([DE], extra=alternatives)
+    from aiscientist.agents.dag import TaskNode
+    assert lab._propose_alternatives("q", TaskNode(id="n1", goal=DE), "no result", [], lambda e: None) \
+        == [DE_RERUN, DE_R_SCRIPT]
+    assert "runs no code the AI writes" not in prompts[0]
+
+
 def test_exploration_does_not_propose_a_code_step():
     assert code_gate.code_step("**Audit** — Check the ambient fraction with `run_code`.")
     assert code_gate.code_step("**Audit** — Check the ambient fraction per cluster.")
