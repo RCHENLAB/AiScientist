@@ -58,6 +58,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "profile_cellranger_libraries": ("aiscientist.tools._lib.cellranger", "profile_cellranger_libraries"),
     "CELLRANGER_FIND_NAMES": ("aiscientist.tools._lib.cellranger", "FIND_NAMES"),
     "CELLRANGER_FIND_MAXDEPTH": ("aiscientist.tools._lib.cellranger", "FIND_MAXDEPTH"),
+    "CELLRANGER_BAM": ("aiscientist.tools._lib.cellranger", "BAM"),
     "genesets_dir": ("aiscientist.tools._lib.analysis_metadata", "_genesets_dir"),
     "looks_like_celltype_column": ("aiscientist.tools._lib.analysis_metadata", "_looks_like_celltype_column"),
     "looks_like_condition_column": ("aiscientist.tools._lib.analysis_metadata", "_looks_like_condition_column"),

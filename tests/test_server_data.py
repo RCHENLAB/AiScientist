@@ -131,16 +131,25 @@ def test_a_cell_ranger_pipestance_copies_the_delivery_not_the_working_files(shar
     from aiscientist.tools.api import describe_cellranger_layout
     found = sd.scan(root / "lab" / "Sample3", root, sd.server_data_roots(), describe_cellranger_layout)
     copied = {rel for rel, _ in found.copy}
+    # The BAM is held back: only CellQC's nuclear-fraction step reads it (issue 179).
     assert copied == {"outs/filtered_feature_bc_matrix.h5", "outs/raw_feature_bc_matrix.h5",
                       "outs/web_summary.html", "outs/metrics_summary.csv",
-                      "outs/possorted_genome_bam.bam", "outs/possorted_genome_bam.bam.bai",
                       "outs/analysis/clusters.csv", "notes.txt"}
+    assert found.held == [("outs/possorted_genome_bam.bam", 1000),
+                          ("outs/possorted_genome_bam.bam.bai", 10)]
     why = {rel: reason for rel, _, reason in found.skipped}
     assert "Loupe" in why["outs/cloupe.cloupe"] and "aggr" in why["outs/molecule_info.h5"]
     assert "outside outs/" in why["SC_RNA_COUNTER_CS/fork0/chunk.bam"] and "_log" in why
     summary = found.summary()
     assert summary["cellranger"] == {"n_libraries": 1, "samples": ["Sample3"], "all_have_bam": True}
-    assert summary["copy_bytes"] == 30 + 90 + 5 + 2 + 1000 + 10 + 1 + len(b"the user's own note")
+    assert summary["copy_bytes"] == 30 + 90 + 5 + 2 + 1 + len(b"the user's own note")
+    assert (summary["held_files"], summary["held_bytes"]) == (2, 1010)
+    # A request that needs the reads copies them too; the working tree's BAM stays out either way.
+    reads = sd.scan(root / "lab" / "Sample3", root, sd.server_data_roots(), describe_cellranger_layout,
+                    include_reads=True)
+    assert {rel for rel, _ in reads.copy} == copied | {"outs/possorted_genome_bam.bam",
+                                                       "outs/possorted_genome_bam.bam.bai"}
+    assert reads.held == [] and reads.copy_bytes == summary["copy_bytes"] + 1010
 
 
 def test_the_mirror_path_is_stable_and_shared_by_parent_and_child(shared):
@@ -338,7 +347,7 @@ def test_without_analysis_on_hpc_server_data_is_read_in_place(shared, tmp_path, 
 def test_check_and_bind_endpoints(shared, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     root, secret = shared
-    monkeypatch.setenv(sd.CONFIRM_GB_ENV, "0.000001")              # ~1 KB: this delivery asks first
+    monkeypatch.setenv(sd.CONFIRM_GB_ENV, "0.0000001")             # ~107 B: this delivery asks first
     conn = _conn(tmp_path, analysis_on_hpc=True)
     gw_app.CONNECTIONS[conn.id] = conn
     try:
@@ -353,6 +362,8 @@ def test_check_and_bind_endpoints(shared, tmp_path, monkeypatch):
         assert r.status_code == 200 and info["confirm"] and info["copies_to_hpc"]
         assert info["primary"] == "outs/filtered_feature_bc_matrix.h5"
         assert "Cell Ranger delivery: 1 library (Sample3); QC route: CellQC" in info["message"]
+        assert "The BAM (0.0 GB) is copied only for a request that asks for the nuclear fraction" \
+            in info["message"] and (info["held_files"], info["held_bytes"]) == (2, 1010)
         assert conn.executor.puts == []                              # checking copies nothing
         bad = client.post("/api/server-data/bind", json={"connection_id": conn.id,
                                                          "path": str(secret / "keys.txt")})

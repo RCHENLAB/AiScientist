@@ -5,7 +5,8 @@ through the browser would copy it out of the server and back in. Instead a user 
 
 1. the path must resolve (symlinks followed) inside one of the folders listed in
    ``AISCIENTIST_SERVER_DATA_ROOTS``: the allowlist is checked here, in code, never by a model;
-2. :func:`scan` lists it once (metadata only) and decides what an analysis needs from it;
+2. :func:`scan` lists it once (metadata only) and decides what an analysis needs from it (a Cell
+   Ranger delivery's BAMs only when the request needs the reads, :func:`wants_reads`);
 3. when analysis runs on HPC3, whose nodes cannot see the server's disks, :func:`sync_to_hpc`
    copies those files to the session's own ``inputs/`` on dfs3b at run start. The
    copy is incremental (a file already there at the same size is skipped, so a second run in the
@@ -42,6 +43,38 @@ _SKIP_SUFFIXES = (".cloupe",)
 _SKIP_NAMES = {".DS_Store", "Thumbs.db"}
 # Not copied from a Cell Ranger delivery: per-molecule records only `cellranger aggr` reads.
 _SKIP_IN_CELLRANGER = {"molecule_info.h5"}
+# Held back from a Cell Ranger delivery unless the request needs the reads (:func:`wants_reads`): the
+# read alignments are most of a delivery (Sample2_Ddx41: 15.6 of 16.8 GB) and only CellQC's
+# nuclear-fraction step reads them, which CellQC skips cleanly when they are absent
+# (RCHENLAB/AiScientist issue 179).
+_READ_ALIGNMENT_SUFFIXES = (".bam", ".cram", ".bam.bai", ".bam.csi", ".cram.crai")
+
+# What a request says when it needs the reads themselves. A word here copies the BAMs, so a false
+# match costs only the copy every run made before; a missed one leaves out the nuclear fraction.
+# ASCII look-arounds instead of \b, so "看BAM文件" matches too. Not "genotype": here it names the
+# conditions compared (wild type vs Ddx41 mutant), not a call made from reads.
+_A, _Z = r"(?<![A-Za-z])", r"(?![A-Za-z])"
+_READS_REQUEST = re.compile(
+    rf"nuclear[\s_-]*fractions?|{_A}dropletqc|{_A}bams?{_Z}|\.bam{_Z}|{_A}crams?{_Z}"
+    rf"|{_A}intron|{_A}exons?{_Z}|{_A}exonic|velocity|velocyto|{_A}scvelo"
+    rf"|{_A}(?:un)?splic(?:e|ed|ing){_Z}|{_A}pileups?{_Z}|{_A}igv{_Z}|{_A}coverage{_Z}"
+    rf"|read[\s-]*(?:level|alignments?){_Z}|aligned\s+reads|{_A}allel(?:e|es|ic){_Z}"
+    rf"|{_A}sn[pv]s?{_Z}|variant[\s-]*call"
+    r"|细胞核(?:的)?(?:比例|分数|占比)|核(?:比例|分数|占比)|内含子|外显子|RNA\s*速度|剪接|剪切|等位基因",
+    re.IGNORECASE)
+
+
+def wants_reads(*texts: "str | None") -> bool:
+    """Whether a request (its text, and the user's words in reviewing its plan) needs the read
+    alignments of a Cell Ranger delivery: the nuclear fraction, the BAM, intronic or spliced reads,
+    coverage, alleles and variant calls. Decided in code, from the user's own words only: a plan the model wrote
+    says that the nuclear fraction is NOT made, and must not bring the BAM in by saying so."""
+    return any(_READS_REQUEST.search(t or "") for t in texts)
+
+
+def is_read_alignment(name: str) -> bool:
+    """A BAM/CRAM file or its index."""
+    return name.lower().endswith(_READ_ALIGNMENT_SUFFIXES)
 
 
 class ServerPathError(ValueError):
@@ -183,6 +216,8 @@ class Scan:
     files: list[tuple[str, int]] = field(default_factory=list)      # (rel, size), everything
     copy: list[tuple[str, int]] = field(default_factory=list)       # what an analysis needs
     skipped: list[tuple[str, int, str]] = field(default_factory=list)
+    # A Cell Ranger delivery's read alignments, not copied because the request does not need them.
+    held: list[tuple[str, int]] = field(default_factory=list)
     cellranger: "dict[str, Any] | None" = None
 
     @property
@@ -192,6 +227,10 @@ class Scan:
     @property
     def copy_bytes(self) -> int:
         return sum(s for _, s in self.copy)
+
+    @property
+    def held_bytes(self) -> int:
+        return sum(s for _, s in self.held)
 
     def summary(self) -> dict:
         skipped_by: dict[str, dict] = {}
@@ -207,6 +246,7 @@ class Scan:
             "kind": "folder" if self.is_dir else "file",
             "n_files": len(self.files), "size_bytes": self.size_bytes,
             "copy_files": len(self.copy), "copy_bytes": self.copy_bytes,
+            "held_files": len(self.held), "held_bytes": self.held_bytes,
             "skipped": list(skipped_by.values()),
             "cellranger": ({"n_libraries": cr["n_libraries"],
                             "samples": [lib["sample"] for lib in cr["libraries"]],
@@ -253,9 +293,14 @@ def _pipestance_internal(rel: str, parent: str, outs: str) -> bool:
 
 
 def scan(path: Path, root: Path, roots: "tuple[Path, ...]",
-         layout_fn: "Callable[[list[str], str], dict | None] | None" = None) -> Scan:
+         layout_fn: "Callable[[list[str], str], dict | None] | None" = None,
+         include_reads: bool = False) -> Scan:
     """List ``path`` and decide what to copy. ``layout_fn`` is
-    ``tools.api.describe_cellranger_layout`` (passed in so this module needs no tools import)."""
+    ``tools.api.describe_cellranger_layout`` (passed in so this module needs no tools import).
+
+    The read alignments (BAM and index) in a Cell Ranger library's own directory go to ``held``
+    instead of ``copy`` unless ``include_reads`` (:func:`wants_reads`). Any other BAM is copied: in
+    a folder that is not a library the BAMs may be the data."""
     if not path.is_dir():
         size = path.stat().st_size
         return Scan(path=path, root=root, is_dir=False, files=[(path.name, size)],
@@ -270,6 +315,7 @@ def scan(path: Path, root: Path, roots: "tuple[Path, ...]",
     # A pipestance is <sample>/outs/ plus Cell Ranger's own working tree beside it (tens of GB of
     # intermediates): only outs/ is the delivery.
     pipestance: list[tuple[str, str]] = []
+    library_dirs = {str(lib.get("rel") or ".") for lib in (layout or {}).get("libraries", [])}
     for lib in (layout or {}).get("libraries", []):
         rel = lib.get("rel") or ""
         if rel == "outs" or rel.endswith("/outs"):
@@ -287,6 +333,9 @@ def scan(path: Path, root: Path, roots: "tuple[Path, ...]",
                                            "reads it)"))
         elif any(_pipestance_internal(rel, parent, outs) for parent, outs in pipestance):
             out.skipped.append((rel, size, "Cell Ranger working files outside outs/"))
+        elif (not include_reads and is_read_alignment(name)
+              and (rel.rsplit("/", 1)[0] if "/" in rel else ".") in library_dirs):
+            out.held.append((rel, size))
         else:
             out.copy.append((rel, size))
     return out
@@ -357,8 +406,10 @@ def sync_to_hpc(executor: Any, scan_result: Scan, remote: str,
 
     ``progress`` gets lines for the run's log; ``on_bytes(bytes done, bytes to copy, files done,
     files to copy)`` the numbers, as the copy goes. Returns ``{"remote", "copied", "copied_bytes",
-    "kept", "kept_bytes", "seconds"}``. Raises :class:`TransferCancelled` when ``should_cancel``
-    turns true, and the executor's error on a failed transfer."""
+    "kept", "kept_bytes", "held_there", "seconds"}``: ``held_there`` lists the held files
+    (``scan_result.held``) an earlier run of the session already copied whole, which stay and are
+    read. Raises :class:`TransferCancelled` when ``should_cancel`` turns true, and the executor's
+    error on a failed transfer."""
     say = progress or (lambda _msg: None)
     count = on_bytes or (lambda *_a: None)
     start = time.monotonic()
@@ -407,5 +458,7 @@ def sync_to_hpc(executor: Any, scan_result: Scan, remote: str,
             executor.put_file(src, dst)
         done_bytes += size
         count(done_bytes, total, i, len(todo))
+    held_there = [rel for rel, size in scan_result.held if have.get(rel) == size]
     return {"remote": remote, "copied": len(todo), "copied_bytes": done_bytes, "kept": kept,
-            "kept_bytes": kept_bytes, "seconds": round(time.monotonic() - start, 1)}
+            "kept_bytes": kept_bytes, "held_there": held_there,
+            "seconds": round(time.monotonic() - start, 1)}

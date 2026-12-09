@@ -22,11 +22,11 @@ The server transport is stdio; authenticated remote MCP HTTP is not implemented.
 | `literature` | `0.0.4` | 4 |
 | `variant-annotation` | `0.0.3` | 1 |
 | `phenotype-diagnosis` | `0.0.4` | 3 |
-| `scgpt-annotation` | `0.0.3` | 1 |
+| `scgpt-annotation` | `0.0.4` | 1 |
 | `data-utilities` | `0.0.2` | 2 |
 
 The seven releases are published in `lijinbio/aiscientist-mcp` and paired with
-`lijinbio/aiscientist-skills` `v0.2.16`. The registry records the exact OCI digest,
+`lijinbio/aiscientist-skills` `v0.2.20`. The registry records the exact OCI digest,
 schema checksum and resource policy for every server; version tags alone are
 never executed. A new pin
 requires reviewing the published assets and updating the server registry and the
@@ -61,6 +61,7 @@ shell entry point stays closed. A deployment can set
 | `timeout` | Optional CLI call timeout in seconds, from 1 to 86400. Default: 15000. |
 | `settings_env` | Optional list of approved nonsecret deployment environment names for an analysis server. Values come from the gateway deployment, never from model arguments or registry values. |
 | `resources` | Optional mapping from original tool name to `[cpus, mem_gb, time_limit]`. Omitted tools inherit the skill's resources. |
+| `gpu_tools` | Optional list of the original tool names of a `gpu:scgpt` server that run on its GPU; its other tools run in a CPU job. Omitted: every tool of the server gets the GPU. |
 | `report` | Optional original name of the server's tool that writes the report of its results in a fixed format. When a written report is wanted, the plan's report step for this server's skill calls it, and the gateway renders what it wrote instead of a model-written manuscript. |
 | `lookups` | Optional list of the server's original tool names that only read: no job that writes the server's state, no model call on the user's account. The experts of a design or interpretation meeting may call them, beside `inspect_dataset`, the run's file lookups (`read_text`, `list_dir`, `find_files`, `stat_path`) and the literature tools; a server's other tools are never offered in a meeting. The report tool cannot be one. |
 | `outputs` | Optional standard outputs of the skill: `{"after": <tool>, "steps": {<tool>: <step title>}, "at": "last" \| "next", "with": {<step tool>: [<tool>, ...]}, "turns": <n>}`, original names. A plan for a new request that runs `after` gets one step for each listed tool it does not already plan, after the server's other steps and before the report (`at: "next"`: right after the `after` step, before any step that reads its result), unless the user's limit rules it out; the server note tells the planner the same. A tool under `with` runs in that output's step: a step of its own that runs only it is merged into the output's step. `turns` (at most 24, only with `with`) is the Scientist's turns for a step that runs one of these tools. A later message of a chat, and a plan that only reads an earlier result, get none. The report tool cannot be one. |
@@ -167,7 +168,7 @@ job's duration; the model can set neither.
 ## retigene-rag
 
 The `retigene` adapter (`agents/retigene.py`) serves the RetiGene gene table lookups and the
-RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.10; the server registers once the installed skills
+RetiGene papers' search and curation tools. The registry pins retigene-rag 0.0.12; the server registers once the installed skills
 release holds its skill with the same image digest.
 
 - **Index.** `AISCIENTIST_RETIGENE_INDEX` names the index's HPC3 folder
@@ -195,9 +196,25 @@ release holds its skill with the same image digest.
   job's duration, the gateway answers each prompt with the session's lab-role completion,
   role `curation` (`gateway/mcp_model_relay.py`). That covers the user's API key, the lab's
   shared model and the session's GPU. Each call is recorded in the user's usage as any lab
-  call is. On a user's key, the curation's `max_cost_usd` and the relay's cap are what is
-  left of their budget, and a spike allowance is announced for the key while the job runs.
-  No key and no model address enters the job.
+  call is. No key and no model address enters the job.
+- **Cost, before approval.** On a user's own key, a plan that runs `submit_curation` shows on its
+  card the server's estimate (`estimate_only=true`: genes, model calls, USD and minutes, no model
+  call) and the cap the plan is approved with (`gateway/curation_estimate.py`). The estimate is
+  one job, started when the first draft names the curation and awaited when the card is shown,
+  until `AISCIENTIST_CURATION_ESTIMATE_WAIT_S` (default 90 s) after it started, so a plan edited
+  while it runs adds no wait of its own; it is kept a week in the
+  state directory for the same server, index, terms, model and prices, so the same curation is
+  not estimated twice. An estimate not back by then does not hold the card: the step says its
+  estimate is not finished, its cap is what is left of the budget (at most
+  `AISCIENTIST_CORPUS_SCAN_MAX_COST_USD`, $20, a curation), and the estimate is added to the waiting
+  card when it comes back, with the cap the card was shown with; approval never waits for it.
+  The cap is the estimate's upper end with half again as headroom, rounded up
+  to $0.05, at least $0.50, never past what is left of the user's budget; a cap the plan states
+  is kept. It is written into the step's settings as `max_cost_usd`, which the run applies as an
+  approved setting: the server does not start a curation whose estimate is above it, and the relay
+  stops answering at it. A spike allowance for that amount is announced for the key while the job
+  runs. On the lab's shared model or the session's GPU there is no estimate job, and the card says
+  the curation costs nothing on the API account.
 - **Cache.** Model replies are kept in the user's tool cache
   (`$AISCIENTIST_TOOL_CACHE/retigene-rag/cache`), so a question asked again reads nothing
   twice. The server also keeps there a look-up of the index (about 32 MB, built by
@@ -218,11 +235,20 @@ release holds its skill with the same image digest.
   says how much was left out, and is kept whole in `artifacts/retigene/<tool>-<call>.json`,
   where `<call>` names the call's arguments, so a later call of the same tool keeps its own file.
 - **Meetings.** The registry's `lookups` are `get_gene`, `find_genes`, `search_sentences`,
-  `search_passages`, `read_passage`, `get_genes` and `get_evidence`: a meeting's expert may
-  check RetiGene's record of a gene or what the papers say when it wants to. `submit_curation`,
-  `verify_genes` and `record_verdicts` (the server keeps which genes it has shown and which
+  `search_passages`, `read_passage`, `get_genes`, `get_evidence`, `find_mechanisms` and
+  `get_mechanism_evidence`: a meeting's expert may
+  check RetiGene's record of a gene, the mechanisms the papers state for it or what the papers say
+  when it wants to. `submit_curation`, `build_mechanism_table`, `verify_genes` and `record_verdicts` (the server keeps which genes it has shown and which
   verdicts it took), `evaluate`, the status tools and the report tool stay with the plan.
 - **Reference.** `evaluate` scores only against the bundled curator reference.
+- **Gene-mechanism table.** `find_mechanisms` (at most 40 rows) and `get_mechanism_evidence` (at most 20 rows) read a
+  table of the papers' HI, dominant-negative, gain- and loss-of-function statements, with no model
+  call. A list of genes with a dominant-negative, gain- or loss-of-function mechanism in the RetiGene
+  papers goes to them (`request_router.mechanism_of`); a haploinsufficiency list stays the curation's.
+  `build_mechanism_table` builds the table through the session's relay as the curation reads: an
+  estimate unless the call says otherwise, capped at $3 unless the call names a cap, never past the
+  user's budget. The collector copies a completed build to `artifacts/retigene/relations/<build_id>/`;
+  the lookups of later runs read the table in the index folder's `relations/`.
 
 Every call the server answers records the server name, package version, release tag, image
 digest, schema checksum and `runs_on` in the run manifest's `mcp_servers` list. Refused calls
@@ -232,11 +258,11 @@ records the skill, image and command hash.
 
 ## Atlas binding
 
-The configured package is `atlas-expression-exploration` 0.0.4, release
-`atlas-expression-exploration-v0.0.4`, with this image:
+The configured package is `atlas-expression-exploration` 0.0.5, release
+`atlas-expression-exploration-v0.0.5`, with this image:
 
 ```text
-docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf
+docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52
 ```
 
 Its skill is `explore-atlas-expression-with-aiscientist-mcp`. The nine planner names
@@ -264,6 +290,15 @@ Transport and registration are generic; `AtlasAdapter` in
   An explicit `atlas` argument must name the attached dataset or that authorized
   source; after validation it is omitted from the call so the server reads its
   bound session copy through `ATLAS_H5AD`.
+- `ATLAS_OBS_COLS` (class, cell type, region, donor, by position) is chosen in the job from
+  the attached file's observation column names and category counts, never its values. A role
+  takes a column named or hinted for it (`majorclass`, `cell_type`, `tissue`, `donorid`, ...);
+  the cell type and the donor, which the server requires, otherwise take the remaining column
+  with the most categories, never a donor, sample, demographic or sequencing column for the
+  cell type. Class and region are left empty when no column is named for them, and no role
+  takes a column with a single value. The server then leaves out the tables and dot plot that
+  need the missing column and says so (`skipped`, `note`): HECA's lens files have no class
+  column, so their results are by cell type.
 - `ATLAS_H5AD=$AISCIENTIST_DATASET` uses the attached dataset's read-only mount.
   Successful calls record the configured release label, resolved path, size and
   mtime in the manifest. Session copies also record `copied_from` in the manifest,
@@ -312,7 +347,11 @@ CellQC checkpoint. A changed upstream QC handoff requires a new scRNA `analysis_
 the server records imported checkpoint identities and refuses stale reuse. The attached clinical case note overrides a model-provided
 phenotype mapping text. The app's detected `mcp_variant_assembly` overrides variant
 assembly arguments, and offline annotation retains the whole-VCF `max_variants=0`
-contract.
+contract. scGPT's `scgpt_annotate` runs on the GPU (`gpu_tools`) and also draws the
+labels and the per-cell confidence on a UMAP; `mcp_scgpt_compare` then reads that
+annotation from the same `analysis_id` in a CPU job and compares the labels with the
+query's clusters or labels and marker genes. The row's `outputs` add the comparison to a
+plan that annotates.
 
 External references and models are deployment settings. `settings_env` admits only
 explicit server-specific names listed in `mcp_analysis.py`, such as
@@ -477,7 +516,7 @@ the server only; it does not call analysis tools.
 For a release update, export from the released digest-pinned image when available:
 
 ```bash
-image='docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf'
+image='docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52'
 apptainer exec "$image" python - --server atlas-expression-exploration-mcp \
   < scripts/export_mcp_tools.py > /tmp/atlas-tools.json
 sha256sum /tmp/atlas-tools.json
@@ -489,13 +528,14 @@ checksum. Schema changes are reviewed code changes, not runtime discoveries.
 The released CLI does not attest the live schemas on each call: keeping the
 snapshot paired with the exact release image is part of this review contract.
 
-The Atlas snapshot is that export from the 0.0.4 image named above (`mcp` 2.3.0), run in a
-Slurm job on HPC3. It has the nine tools of 0.0.3 with two differences: the description of
-`submit_query`, and `get_summary` takes `level` as one of `majorclass`, `celltype` and
-`region_class`.
+The Atlas snapshot is that export from the 0.0.5 image named above (`mcp` 2.3.0). It has nine
+tools; `get_summary`, `plot_dotplot` and `plot_violin` say what they give for an atlas without a
+class column.
 
-The retigene-rag 0.0.10 snapshot is the same export from its released image. It has fourteen tools:
-the twelve of 0.0.6, `verify_genes` and `record_verdicts`. The
+The retigene-rag 0.0.12 snapshot is the same export from its released image. It has seventeen tools:
+the twelve of 0.0.6, `verify_genes` and `record_verdicts`, and the gene-mechanism table's
+`find_mechanisms`, `get_mechanism_evidence` and `build_mechanism_table`. `search_passages` ranks by
+meaning and words, at most 3 passages from one paper, and its `terms` weigh instead of filtering. The
 cellqc listing is that of 0.0.5, exported from the 0.0.6 image; 0.0.7 changes no tool definition (it
 hands each library's diagnostic plots on under `figures/`).
 

@@ -135,11 +135,34 @@ def test_invalid_arguments_are_rejected_before_a_job(registry, args):
     {"prefix": "", "aliases": {"check": "write_report"}},
     {"lookups": "check"}, {"lookups": ["other"]}, {"lookups": ["check", "check"]}, {"lookups": [1]},
     {"report": "check", "lookups": ["check"]},
+    {"gpu_tools": ["check"]}, {"runs_on": "gpu:scgpt", "gpu_tools": "check"},
+    {"runs_on": "gpu:scgpt", "gpu_tools": ["other"]}, {"runs_on": "gpu:scgpt", "gpu_tools": ["check", "check"]},
+    {"runs_on": "gpu:scgpt", "gpu_tools": [1]},
 ])
 def test_invalid_pins_paths_and_execution_policy_are_refused(tmp_path, change):
     config = write_config(tmp_path, overrides=change)
     with pytest.raises(ValueError):
         bridge.load_servers(config)
+
+
+@pytest.mark.parametrize(("gpu_tools", "expected"), [
+    (None, {"check": True, "status": True}),           # no list: every tool of a gpu:scgpt server
+    (["check"], {"check": True, "status": False}),     # the others run in a CPU job
+])
+def test_only_a_gpu_servers_gpu_tools_get_the_gpu(tmp_path, monkeypatch, skill_release, gpu_tools, expected):
+    entries = [{"name": name, "description": f"{name} a table.", "inputSchema": copy.deepcopy(SCHEMA)}
+               for name in ("check", "status")]
+    overrides = {"runs_on": "gpu:scgpt", **({"gpu_tools": gpu_tools} if gpu_tools else {})}
+    monkeypatch.setenv("AISCIENTIST_MCP_CONFIG", str(write_config(tmp_path, entries=entries, overrides=overrides)))
+    write_skill(tmp_path / "skills")
+    skill_release(tmp_path / "skills")
+    server, = bridge.load_servers()
+    assert {name: server.needs_gpu(name) for name in expected} == expected
+    runner = Runner()
+    for tool in build(runner):
+        assert tool.executor({"text": "x"}, HarnessContext(workspace=tmp_path / "run"))["status"] == "ok"
+    assert {shlex.split(next(line for line in command.splitlines() if line.startswith("aiscientist-mcp ")))[6]:
+            kw["gpu"] for command, _, kw, _ in runner.calls} == expected
 
 
 def test_a_servers_lookups_are_named_by_their_planner_names(tmp_path, monkeypatch):

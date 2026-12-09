@@ -239,6 +239,33 @@ def test_a_curation_on_a_priced_key_always_carries_a_cap(monkeypatch, asked, sen
     assert adapter().prepare(args, executor, tool="submit_curation").arguments["max_cost_usd"] == sent
 
 
+def test_the_relay_stops_at_the_cap_the_call_carries(monkeypatch, tmp_path):
+    """Issue 179: a curation approved with the plan up to a cap never spends past it. The server checks its
+    estimate against max_cost_usd before it starts; the relay that answers its prompts stops at the same
+    figure, not only at what is left of the budget."""
+    monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
+    b = mcp_model_relay.Binding(complete=None, model="claude-haiku-5-5", metered=True, rates=(0.1, 0.5), cap=4.0)
+    relay = FakeRelay(b)
+    p = adapter().prepare({"question": "q", "max_cost_usd": 0.6}, type("E", (), {"model_relay": relay})(),
+                          tool="submit_curation")
+    assert p.arguments["max_cost_usd"] == 0.6 and relay.calls[-1].binding.cap == 0.6
+    assert relay.calls[-1].binding.model == "claude-haiku-5-5" and b.cap == 4.0     # the session's own is unchanged
+    # the real relay call: ModelRelay and the key's spike allowance get the call's cap
+    seen = {}
+    monkeypatch.setattr(mcp_model_relay, "ModelRelay", lambda *a, **kw: seen.update(kw) or type(
+        "R", (), {"start": lambda self: None, "stop": lambda self: None})())
+    held = []
+    real = mcp_model_relay.SessionModelRelay(
+        lambda: mcp_model_relay.Binding(complete=None, model="m", metered=True, cap=4.0,
+                                        allowance=lambda usd: held.append(usd) or Held(usd)),
+        lambda: None, str(tmp_path))
+    executor = type("E", (), {"model_relay": real})()
+    p = adapter().prepare({"question": "q", "max_cost_usd": 0.6}, executor, tool="submit_curation")
+    with p.around():
+        pass
+    assert seen["max_cost_usd"] == 0.6 and held == [0.6]
+
+
 def test_adapter_clamps_and_refusals(monkeypatch):
     monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
     a, executor = adapter(), object()
@@ -271,6 +298,39 @@ def test_the_note_names_the_agents_own_reading_only_where_the_server_has_it():
             "-> write_report if asked.") in note
     older = retigene.RetigeneAdapter(planner_name=lambda n: n, tools=names - {"record_verdicts"}).description
     assert "verify_genes" not in older and "final_grade" not in older
+
+
+def test_a_table_build_reads_with_the_sessions_model_under_its_own_cap(monkeypatch):
+    """retigene-rag 0.0.11's build_mechanism_table reads the corpus with a model, as the curation does: through
+    the session's relay, never past the user's budget. A call that names nothing is the server's own default,
+    an estimate under $3, not a build capped only by the budget."""
+    monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
+    b = mcp_model_relay.Binding(complete=None, model="claude-haiku-5-5", metered=True, rates=(0.1, 0.5), cap=10.0)
+    relay = FakeRelay(b)
+    executor = type("E", (), {"model_relay": relay})()
+    est = adapter().prepare({}, executor, tool="build_mechanism_table")
+    assert est.arguments == {"estimate_only": True, "max_cost_usd": retigene.BUILD_CAP_USD}
+    assert est.around is None and "RETIGENE_PROVIDER=relay" in est.setup and len(relay.calls) == 1
+    build = adapter().prepare({"estimate_only": False, "max_cost_usd": 25}, executor, tool="build_mechanism_table")
+    assert build.arguments["max_cost_usd"] == 10.0 and build.around is not None     # the budget's cap
+    assert "RETIGENE_CHECK_MODEL=claude-haiku-5-5" in build.setup and build.read_only == (INDEX,)
+    with pytest.raises(ValueError, match="cannot answer the table build"):
+        adapter().prepare({"estimate_only": False}, object(), tool="build_mechanism_table")
+
+
+def test_the_mechanism_lookups_are_bounded_and_named_only_where_the_server_has_them(monkeypatch):
+    monkeypatch.setenv("AISCIENTIST_RETIGENE_INDEX", INDEX)
+    a, executor = adapter(), object()
+    found = a.prepare({"mechanisms": ["DN"], "limit": 500}, executor, tool="find_mechanisms")
+    assert found.arguments["limit"] == retigene.MAX_TABLE_ROWS and found.around is None
+    assert "RETIGENE_PROVIDER" not in found.setup                                   # a lookup calls no model
+    ev = a.prepare({"gene": "CRX", "limit": 500}, executor, tool="get_mechanism_evidence")
+    assert ev.arguments["limit"] == retigene.MAX_EVIDENCE_ROWS
+    assert "find_mechanisms" not in a.description
+    names = {"submit_curation", "find_mechanisms", "get_mechanism_evidence", "build_mechanism_table"}
+    note = retigene.RetigeneAdapter(planner_name=lambda n: n, tools=names).description
+    assert ("find_mechanisms (takes RetiGene's filters) / get_mechanism_evidence, a table built once, no model "
+            "call; build_mechanism_table only when the user asks to build it.") in note
 
 
 def run_collector(tmp_path, monkeypatch, capsys, result, tool="submit_curation", call="0123456789"):
@@ -309,16 +369,37 @@ def test_collector_names_no_server_path_and_copies_the_tables(tmp_path, monkeypa
     assert json.loads((tmp_path / "artifacts" / "retigene" / "submit_curation-0123456789.json").read_text()) == shown
 
 
+def test_collector_copies_a_built_mechanism_table(tmp_path, monkeypatch, capsys):
+    bid = "mech-0123456789ab"
+    folder = tmp_path / "env" / "retigene-rag" / "relations" / bid
+    folder.mkdir(parents=True)
+    for name in ("gene_mechanism.tsv", "gene_mechanism_evidence.tsv", "gene_mechanism.json"):
+        (folder / name).write_text(name)
+    result = {"build_id": bid, "state": "COMPLETED", "edges": 12, "note": f"in {folder}"}
+    _, out, shown = run_collector(tmp_path, monkeypatch, capsys, result, tool="build_mechanism_table")
+    assert str(tmp_path) not in out and shown["files"] == f"retigene/relations/{bid}/"
+    copied = tmp_path / "artifacts" / "retigene" / "relations" / bid
+    assert sorted(p.name for p in copied.iterdir()) == ["gene_mechanism.json", "gene_mechanism.tsv",
+                                                        "gene_mechanism_evidence.tsv"]
+    # An estimate writes no table, and a build id that is not one copies nothing.
+    run_collector(tmp_path, monkeypatch, capsys, {"build_id": "mech-ffffffffffff", "state": "ESTIMATE"},
+                  tool="build_mechanism_table")
+    run_collector(tmp_path, monkeypatch, capsys, {"build_id": "../x", "state": "COMPLETED"},
+                  tool="build_mechanism_table")
+    assert sorted(p.name for p in (tmp_path / "artifacts" / "retigene" / "relations").iterdir()) == [bid]
+
+
 def test_a_meetings_experts_may_call_the_lookups_but_never_the_curation():
-    """The registry's lookups are what a meeting's experts are offered. The curation spends the
-    user's model and starts a long job, the report writes, evaluate and the status tools are the
-    plan's business: none of them is a lookup."""
+    """The registry's lookups are what a meeting's experts are offered. The curation and the table build
+    spend the user's model and start a long job, the report writes, evaluate and the status tools are the
+    plan's business: none of them is a lookup. The gene-mechanism table's two readers are."""
     from aiscientist.agents.mcp_bridge import load_servers
     rag = next(s for s in load_servers() if s.name == retigene.SERVER)
     assert set(rag.lookups) == {"get_gene", "find_genes", "search_sentences", "search_passages",
-                                "read_passage", "get_genes", "get_evidence"}
+                                "read_passage", "get_genes", "get_evidence", "find_mechanisms",
+                                "get_mechanism_evidence"}
     assert not set(rag.lookups) & {"submit_curation", "write_report", "evaluate", "curation_status",
-                                   "list_curations"}
+                                   "list_curations", "build_mechanism_table"}
 
 
 def test_each_call_keeps_its_own_result_file(tmp_path, monkeypatch, capsys):
@@ -441,6 +522,32 @@ def test_the_curation_runs_inside_the_sessions_relay(registry, tmp_path, monkeyp
     runner.result = {"curation_id": "c", "state": "FAILED", "error": "RelayStopped: the run was stopped"}
     failed = tools["submit_curation"].executor({"question": "q"}, ctx)
     assert failed["status"] == "error" and "the run was stopped" in failed["error"]
+
+
+def test_the_plans_estimate_is_one_job_of_the_runs_curation_tool_with_no_model_call(registry, tmp_path):
+    """What the gateway's plan review runs (gateway/curation_estimate): the run's own submit_curation tool with
+    estimate_only=true, priced for the session's model, and no relay serving prompts while it runs."""
+    from aiscientist.gateway import curation_estimate as ce
+
+    b = mcp_model_relay.Binding(complete=None, model="claude-haiku-5-5", metered=True, rates=(1.0, 5.0), cap=4.0)
+    runner = Runner(FakeRelay(b))
+    runner.result = {"curation_id": "haploinsufficiency-0123456789ab", "state": "ESTIMATE", "estimate": {
+        "genes": 312, "calls": [1190, 1350], "cost_usd": [0.214, 0.381], "minutes": [4.1, 6.2]}}
+    catalog = bridge.build_mcp_tools(runner, make_run_in_environment_tool(runner))
+    tool, version = ce.curation_tool(catalog)
+    assert tool.name == "submit_curation" and version == "0.0.1"
+    ctx = HarnessContext(workspace=tmp_path / "run")
+    estimator = ce.Estimator(lambda args: tool.executor(args, ctx), ce.EstimateCache())
+    plan = ("plan: 1\nsteps:\n  - id: c\n    title: Curate\n    tool: submit_curation\n"
+            "    does: Run `submit_curation` over the corpus.\n")
+    entries, pinned = ce.plan_costs(
+        plan, tool=tool.name, question="Which genes are haploinsufficient?", binding=lambda: b,
+        estimator=estimator, wait_s=10,
+        key_of=lambda args, bb: ce.cache_key(args, version=version, index=INDEX, model=bb.model, rates=bb.rates))
+    assert entries[0]["cost_usd"] == [0.214, 0.381] and entries[0]["cap_usd"] == 0.6
+    assert "max_cost_usd: 0.6" in pinned
+    command, _image, _kw, serving = runner.calls[0]
+    assert not serving and '"estimate_only": true' in command and "RETIGENE_PRICE_IN=1.0" in command
 
 
 def test_without_an_index_the_tools_are_not_offered(registry, monkeypatch):

@@ -489,12 +489,30 @@ def test_a_question_that_is_not_retigene_rags_keeps_its_route(tmp_path, monkeypa
 
 def test_a_list_of_genes_with_another_property_stays_the_corpus_scan(tmp_path, monkeypatch):
     # retigene-rag's curation grades haploinsufficiency only; the literature server's scan reads the
-    # corpus with a task spec for any other property.
+    # corpus with a task spec for any other property, unless the pinned server has the mechanism table.
     conn = _conn(tmp_path)
     monkeypatch.setattr(gw_app, "_gene_table_lookups_offered", lambda c: True)
+    monkeypatch.setattr(gw_app, "_mechanism_table_offered", lambda: False)
     monkeypatch.setattr(gw_app, "_corpus_ask",
                         lambda c, q: rr.CorpusAsk(rr.LIST, "dominant-negative mechanism", None, 0.9, "model"))
     assert gw_app._retigene_route(conn, QUESTION) == ""
+
+
+def test_a_list_of_genes_with_a_mechanism_is_the_mechanism_tables(tmp_path, monkeypatch):
+    """retigene-rag 0.0.11 (issue 152 item 6): the genes the papers state a dominant-negative, gain- or
+    loss-of-function mechanism for are rows of its gene-mechanism table; another property is not."""
+    conn = _conn(tmp_path)
+    monkeypatch.setattr(gw_app, "_gene_table_lookups_offered", lambda c: True)
+    monkeypatch.setattr(gw_app, "_mechanism_table_offered", lambda: True)
+    prop = {"value": "dominant-negative mechanism"}
+    monkeypatch.setattr(gw_app, "_corpus_ask", lambda c, q: rr.CorpusAsk(rr.LIST, prop["value"], None, 0.9, "model"))
+    assert gw_app._retigene_route(conn, QUESTION) == (
+        "asks for the genes the RetiGene papers state a dominant negative mechanism for: retigene-rag's "
+        "gene-mechanism table holds them")
+    prop["value"] = "toxic gain of function"
+    assert "gain of function" in gw_app._retigene_route(conn, "Which genes act this way in the RetiGene papers?")
+    prop["value"] = "photoreceptor degeneration in mice"
+    assert gw_app._retigene_route(conn, "Which genes cause photoreceptor degeneration in the RetiGene papers?") == ""
 
 
 def test_without_retigene_rag_the_list_question_is_the_literature_servers_curation(tmp_path, monkeypatch):

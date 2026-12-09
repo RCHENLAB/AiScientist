@@ -88,7 +88,7 @@ const sandbox = {
   // The side panel (its Plan tab) and the chat entry of an answered plan are drawn elsewhere.
   renderPlanPanel() {}, selectSideTab() {}, openPlanPanel: () => log.push("panel:open"), drawAnsweredPlan() {},
   wirePlanEntry() {}, planEntryHtml: () => "",
-  planEstimateMarkdown: () => "",
+  planEstimateMarkdown: () => "", planModelCostMarkdown: () => "",
   setChatRunning: (c, r) => { c.running = r; },
   startAssistantStream: (c) => { c.run = { text: "", thinking: "", feed: [] }; },
   alreadyHaveRun: () => false, appendArtifacts() {},

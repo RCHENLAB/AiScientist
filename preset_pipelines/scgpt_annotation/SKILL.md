@@ -1,7 +1,7 @@
 ---
 name: scgpt_annotation
 description: scGPT foundation-model per-cell annotation for a .h5ad — transfers reference cell-type labels + calibrated confidence to every cell, AND independently cross-validates ANY existing celltype/majorclass labels the data already carries. Use for scGPT / .sif / foundation-model annotation, per-cell labelling, OR an independent second-opinion check of a dataset's existing cell-type labels.
-tools: mcp_scgpt_annotate, mcp_run_scanpy_qc, mcp_run_cellqc, mcp_run_clustering, mcp_run_de, mcp_run_enrichment, mcp_literature_search, run_code
+tools: mcp_scgpt_annotate, mcp_scgpt_compare, mcp_run_scanpy_qc, mcp_run_cellqc, mcp_run_clustering, mcp_run_de, mcp_run_enrichment, mcp_literature_search, run_code
 data_type: scrna
 outputs:
   - path: data/scgpt_predictions.csv
@@ -9,6 +9,26 @@ outputs:
     tool: mcp_scgpt_annotate
     description: The scGPT cell-type label and confidence for every cell of the uploaded matrix, indexed by the original cell barcode.
     required: true
+  - path: figures/scgpt_umap_labels.png
+    kind: figure
+    tool: mcp_scgpt_annotate
+    description: UMAP of the cells coloured by scGPT predicted label, on the query's own UMAP or one computed from its counts.
+    required: true
+  - path: figures/scgpt_umap_confidence.png
+    kind: figure
+    tool: mcp_scgpt_annotate
+    description: The same UMAP coloured by each cell's scGPT confidence.
+    required: false
+  - path: tables/scgpt_vs_*_confusion.csv
+    kind: table
+    tool: mcp_scgpt_compare
+    description: Cells of each reference group (an existing label column or Leiden clusters) by scGPT predicted label.
+    required: true
+  - path: figures/scgpt_marker_dotplot.png
+    kind: figure
+    tool: mcp_scgpt_compare
+    description: Dot plot of marker genes across the scGPT predicted labels.
+    required: false
   - path: figures/umap_clusters.png
     kind: figure
     tool: mcp_run_clustering
@@ -89,8 +109,8 @@ Adapt parameters to THIS dataset; plan ordered steps that:
 2. QC the dataset (`mcp_run_scanpy_qc` for one matrix; `mcp_run_cellqc` INSTEAD when the data profile says the input is a folder of 10x Cell Ranger outputs (raw + filtered matrices): it corrects ambient RNA, removes doublets and writes the same normalised checkpoint) — this prepares the data for the INDEPENDENT structure/figures below, not for scGPT.
 3. Cluster independently (`mcp_run_clustering`): neighbors -> Leiden -> UMAP, giving data-driven structure that does NOT depend on the scGPT labels.
 4. Find marker genes per cluster (`mcp_run_de`) so the clusters' biology can be read directly from the data.
-5. CROSS-VALIDATE the scGPT per-cell labels: a confusion-style comparison against the independent Leiden cluster structure AND — when the dataset carries a `celltype`/`majorclass` column — directly against those existing labels (agreement %, per-label confidence, the populations where scGPT disagrees), plus the scGPT confidence distribution flagging low-confidence cells/populations. **Merge the predictions by BARCODE, never by row order (see the ⚑ callout below).** No curated tool covers this — adapt the reference template `crossvalidate_scgpt_vs_leiden.py` via `run_code`; it does the barcode-safe merge and covers BOTH the Leiden confusion table AND the existing majorclass/celltype agreement, so adapt it rather than writing the merge from scratch.
-6. Produce figures: UMAP colored by scGPT predictions AND by Leiden cluster, the confidence distribution, and violins of canonical markers for the predicted types.
+5. CROSS-VALIDATE the scGPT per-cell labels with `mcp_scgpt_compare`, same `analysis_id` as step 1 (a CPU job; it joins the predictions to the query by BARCODE itself). Name the query's existing `celltype`/`majorclass` column(s) in `reference` when the data carries them; without one it compares against Leiden clusters it computes on the query. For each reference it returns the confusion table, agreement (majority agreement, adjusted Rand index, NMI), each group's top scGPT label, purity and median confidence, and the groups below 50% purity. Pass the canonical markers of the expected types in `markers` to get them by predicted label; otherwise it takes the top genes of each reference group. Comparing the labels with the step-3 Leiden clusters of the QC'd data needs `run_code` (adapt the template `crossvalidate_scgpt_vs_leiden.py`, which merges by barcode, see the ⚑ callout): plan it only where `run_code` is enabled.
+6. Figures: the UMAP coloured by scGPT label and by confidence come with step 1; step 5 draws the reference-by-label heatmap, the reference and the labels side by side on the same UMAP, the confidence by reference group and the marker dot plot; step 3 draws the UMAP by Leiden cluster. Plan no separate figure step for these.
 7. **GROUND THE BIOLOGY — this is what the write-up is allowed to draw on.**
    `mcp_run_enrichment` over the step-4 cluster markers (and over any condition contrast the study
    carries). The report writer may name ONLY pathways, enrichment terms and citations that appear

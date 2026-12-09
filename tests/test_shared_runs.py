@@ -120,7 +120,8 @@ def test_a_whole_version_is_one_attachment_toward_the_limit(gw, env, tmp_path):
 
 def _admit(gw, conn, req, monkeypatch, copies):
     monkeypatch.setattr(gw, "_sync_server_path",
-                        lambda c, p, root, say: copies.append(str(p)) or ("/sessions/inputs/x", {"a"}))
+                        lambda c, p, root, say, include_reads=False: copies.append(str(p))
+                        or ("/sessions/inputs/x", {"a"}))
     monkeypatch.setattr(gw, "_kept_data_root", lambda c: None)
     said, warned, refused = [], [], []
     bound = gw._select_bound_datasets(req)

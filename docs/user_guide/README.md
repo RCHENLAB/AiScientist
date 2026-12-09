@@ -222,9 +222,10 @@ or reuse a dataset you already have.
 
    <img src="images/folder-chip.webp" width="538" alt="The uploaded folder attached to the chat">
 
-> **Single-cell data:** upload the Cell Ranger output folder without the BAM file. Include the matrix
-> folders (`filtered_feature_bc_matrix`, `raw_feature_bc_matrix`, or their `.tar.gz`), not only the
-> `.h5` files: ambient-RNA correction reads the folders.
+> **Single-cell data:** upload the Cell Ranger output folder without the BAM file, unless you want the
+> nuclear fraction: only that CellQC plot reads it, and a run uses it only when you ask for the nuclear
+> fraction. Include the matrix folders (`filtered_feature_bc_matrix`, `raw_feature_bc_matrix`, or
+> their `.tar.gz`), not only the `.h5` files: ambient-RNA correction reads the folders.
 
 ### Use a dataset you already have
 

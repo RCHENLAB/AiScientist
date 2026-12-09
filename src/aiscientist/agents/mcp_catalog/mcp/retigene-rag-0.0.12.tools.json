@@ -147,6 +147,183 @@
     }
   },
   {
+    "name": "find_mechanisms",
+    "description": "The genes the RetiGene papers state a mechanism for (HI, DN, GOF, LOF), from a table read once from the\nwhole corpus: every edge meeting ALL conditions, complete. support: stated (default), hedged, contested,\nruled_out or any; eye, human; RetiGene's phenotypes, inheritance, status as in find_genes.\n\n# find_mechanisms\n\nThe gene-mechanism table: which disease mechanism the RetiGene papers state for each gene, read from\nevery sentence of the corpus that names one (built once; `table` says when and by which model). Every\nedge that meets ALL the conditions, with the counts; the list is complete for the table. mechanisms: HI\n(haploinsufficiency), DN (dominant negative), GOF (gain of function), LOF (loss of function). support\n(default stated): stated (a sentence naming the gene asserts it), hedged (only proposed or read once),\ncontested (sentences for and against), ruled_out, or any. eye: only edges with an eye-disease sentence;\nhuman: only edges with patient evidence. phenotypes, inheritance, status: RetiGene's, as in find_genes:\nonly the genes RetiGene lists with them (`retigene_group` counts that group). group_by: mechanism or\nsupport. Each row has the best sentence with PMID and page; get_mechanism_evidence gives all of them.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mechanisms": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mechanisms"
+        },
+        "genes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Genes"
+        },
+        "support": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Support"
+        },
+        "eye": {
+          "default": false,
+          "title": "Eye",
+          "type": "boolean"
+        },
+        "human": {
+          "default": false,
+          "title": "Human",
+          "type": "boolean"
+        },
+        "phenotypes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Phenotypes"
+        },
+        "inheritance": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inheritance"
+        },
+        "status": {
+          "default": "",
+          "title": "Status",
+          "type": "string"
+        },
+        "group_by": {
+          "default": "",
+          "title": "Group By",
+          "type": "string"
+        },
+        "limit": {
+          "default": 40,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "title": "find_mechanismsArguments"
+    }
+  },
+  {
+    "name": "get_mechanism_evidence",
+    "description": "One gene's sentences in the gene-mechanism table, paged: what each counts as (stated, hedged, against,\nnone), verbatim with PMID and page. gene: a symbol or an HGNC alias; mechanism: HI, DN, GOF, LOF or empty.\n\n# get_mechanism_evidence\n\nEvery sentence behind one gene's edges in the gene-mechanism table, paged: for each sentence and\nmechanism what it counts as (stated, hedged, against, or none: a reference entry, a cited title or a\nnegation read once), the stance of the two readings, scope (the gene or one variant), evidence type,\nphenotype and its kind, organism, and the sentence verbatim with PMID and page. gene: a symbol, previous\nsymbol or alias. mechanism: HI, DN, GOF or LOF, or empty for all. `edges` is the gene's row per\nmechanism. found=false: no sentence of the corpus that names a mechanism in words states one for it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "gene": {
+          "title": "Gene",
+          "type": "string"
+        },
+        "mechanism": {
+          "default": "",
+          "title": "Mechanism",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "limit": {
+          "default": 20,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gene"
+      ],
+      "title": "get_mechanism_evidenceArguments"
+    }
+  },
+  {
+    "name": "build_mechanism_table",
+    "description": "Build the gene-mechanism table, ONLY when the user asks: about 2,400 model calls, $1-1.6 with Claude\nHaiku. estimate_only (default true): its size and cost, no model call; max_cost_usd caps it.\n\n# build_mechanism_table\n\nBuild the gene-mechanism table that find_mechanisms and get_mechanism_evidence read. ONLY when the user\nasks to build or rebuild it: it reads every corpus sentence that states haploinsufficiency, a dominant-negative\neffect, a gain or a loss of function, twice, with the check model (about 2,400 calls, $1-1.6 and 10-20 minutes\nwith Claude Haiku), and the code merges the readings into edges with their evidence. estimate_only=true (the\ndefault): the genes, sentences, calls, tokens and cost, with no model call. Refuses when the estimate's upper\nend exceeds max_cost_usd (0 = no limit), and stops when the calls made pass it; the replies read so far are\nkept, so building again goes on from there. genes: these genes only (a trial). A build with the same rules,\nmodel, corpus and genes is reused. Returns the build_id and the table's size; the lookups of this run read it\nwhen the index holds no table (to share it, copy relations/<build_id>/ into the index's relations/).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "estimate_only": {
+          "default": true,
+          "title": "Estimate Only",
+          "type": "boolean"
+        },
+        "max_cost_usd": {
+          "default": 3.0,
+          "title": "Max Cost Usd",
+          "type": "number"
+        },
+        "genes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Genes"
+        }
+      },
+      "title": "build_mechanism_tableArguments"
+    }
+  },
+  {
     "name": "search_sentences",
     "description": "Keyword search over every sentence of the corpus. Returns ALL sentences that hold any of the terms, one\nper line as 'PMID <pmid> p<page> c<chunk>: <sentence>', in pages of `limit` (at most 200; page with\noffset until next_offset is null), with the total count. Case, spaces, hyphens and PDF ligatures are\nignored and a term matches inside words, so 'haploinsufficien' finds haploinsufficient and\nhaplo-insufficiency, and 'loss of function' finds loss-of-function. Terms need at least 4 letters.\ngene: only sentences that name that symbol as a word; aliases=true also counts the gene's HGNC previous\nsymbols and aliases (gene_names lists them). With gene, `gene_facts` is RetiGene's record of it.",
     "inputSchema": {
@@ -188,7 +365,7 @@
   },
   {
     "name": "search_passages",
-    "description": "Search by meaning (chunk co-embedding, PubMedBERT): the passages (about 300 words each) nearest the query,\nas written, with PMID, page, title and cosine. With `terms`, only passages holding one of them are ranked\n(keywords and embedding together). It ranks passages by their main topic, so it suits a question about one\ngene, disease or method, and misses claims made in passing: for every gene with a property, use\nsearch_sentences and submit_curation. At most 10. gene: for a question about one gene; its passages are\nranked first (those of its RetiGene key papers, and those that name it by symbol or HGNC alias) and the rest\nof the corpus fills what is left. Each passage's `scope` says which it is, and `gene_facts` is RetiGene's\nrecord of the gene.",
+    "description": "Search passages (about 300 words each) by meaning and words: the chunk co-embedding (PubMedBERT), the\nquery's own words and `terms` (words or phrases to weigh, such as a disease name or 'loss of function';\n`terms` maps each to the number of passages that hold it), merged, at most 3 passages from one paper, at\nmost 10 in all, as written, with PMID, page, title and cosine. A gene the query names puts the passages\nthat name it first. It suits a question about one gene, disease or method, and misses claims made in\npassing: for every gene with a property, use search_sentences and submit_curation. gene: for a question\nabout one gene; its passages are ranked first (those of its RetiGene key papers, and those that name it by\nsymbol or HGNC alias) and the rest of the corpus fills what is left. Each passage's `scope` says which it\nis, and `gene_facts` is RetiGene's record of the gene.",
     "inputSchema": {
       "type": "object",
       "properties": {

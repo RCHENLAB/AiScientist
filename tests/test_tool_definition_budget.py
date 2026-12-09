@@ -19,10 +19,12 @@ from aiscientist.agents.research_harness import HarnessContext, ResearchHarness,
 from aiscientist.agents.research_lab.tooling import _planner_tools_block
 
 ROOT = Path(__file__).resolve().parents[1]
-TURN_BUDGET = 96_000         # characters of tool definitions sent with one Scientist turn
-PLANNER_BUDGET = 42_000      # characters of the planner's tool list (102,156 before #155)
+TURN_BUDGET = 101_000        # characters of tool definitions sent with one Scientist turn
+PLANNER_BUDGET = 45_000      # characters of the planner's tool list (102,156 before #155)
 # Raised from 95,000 and 40,000 for retigene-rag 0.0.8's verify_genes and record_verdicts (about 1,800
-# characters of definitions): the planner's list is 41,119, a turn with model-written code on 95,309.
+# characters of definitions), to 99,000 and 44,000 for scgpt-annotation 0.0.4's scgpt_compare, then to 101,000
+# and 45,000 for retigene-rag 0.0.11's three gene-mechanism tools (about 2,600 characters, each description cut to
+# its short part): the planner's list is 44,116, a turn with model-written code on 100,572.
 ENTRIES = [(server.name, entry) for server in configured_servers() for entry in server.tools]
 
 
@@ -147,21 +149,29 @@ def test_each_server_note_is_stated_once_per_scientist_request(catalog):
     messages, tools = seen[0]
     sent = messages[0]["content"] + json.dumps(tools)
     notes = {t.server_note for t in _mcp(catalog)}
-    assert len(notes) == 3                        # seven analysis servers share one note
+    # Seven analysis servers share one note; scgpt-annotation adds its standard outputs to it.
+    assert len(notes) == 4
     for note in notes:
-        assert sent.count(note) == 1, note[:60]
+        assert all(sent.count(part) == 1 for part in _stated(note, catalog)), note[:60]
     assert "read_tool_source(tool=...)" in messages[0]["content"]
-    # Every server is named on its note's line, so no MCP tool is left without its note.
+    # Every server is named on its note's lines, so no MCP tool is left without its note.
     lines = [row for row in messages[0]["content"].splitlines() if row.startswith("- ")]
     for tool in _mcp(catalog):
-        line = next(row for row in lines if row.endswith(": " + tool.server_note))
-        assert tool.provider["server"] in line[2:].split(": ", 1)[0].split(", "), tool.name
+        for part in _stated(tool.server_note, catalog):
+            line = next(row for row in lines if row.endswith(": " + part))
+            assert tool.provider["server"] in line[2:].split(": ", 1)[0].split(", "), tool.name
+
+
+def _stated(note, catalog):
+    """How a server's note is written: whole, or the shared analysis note and the sentence added to it."""
+    shared = next(t.server_note for t in _mcp(catalog) if t.provider["server"] == "scrna-analysis")
+    return [shared, note[len(shared):].strip()] if note != shared and note.startswith(shared) else [note]
 
 
 def test_each_server_note_is_stated_once_in_the_planner_list(catalog):
     block = _planner_tools_block(catalog, {})
     for note in {t.server_note for t in _mcp(catalog)}:
-        assert block.count(note) == 1, note[:60]
+        assert all(block.count(part) == 1 for part in _stated(note, catalog)), note[:60]
     assert "read_tool_source(tool=...)" not in block
 
 
@@ -192,6 +202,15 @@ def test_an_exact_args_step_sends_the_same_tools_and_only_its_servers_notes(cata
     assert messages[0]["content"].count(by_server["scrna-analysis"]) == 1
     assert by_server["retigene-rag"] not in messages[0]["content"]
     assert by_server["atlas-expression-exploration"] not in messages[0]["content"]
+
+
+def test_a_note_that_adds_to_a_shared_note_states_only_its_addition():
+    from types import SimpleNamespace
+    tools = [SimpleNamespace(name=name, server_note=note, provider={"server": server}) for name, server, note in (
+        ("a", "one", "Shared note."), ("b", "two", "Shared note."), ("c", "three", "Shared note. Three's outputs."))]
+    assert server_notes(tools).splitlines()[1:] == ["- one, two, three: Shared note.", "- three: Three's outputs."]
+    # Alone, the server's note is written whole.
+    assert server_notes(tools[2:]).splitlines()[1:] == ["- three: Shared note. Three's outputs."]
 
 
 def test_no_server_note_no_block():

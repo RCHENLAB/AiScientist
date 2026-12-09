@@ -108,9 +108,16 @@ class Server:
     # these tools (0: the default), for a step that pages through a result and then records on it.
     outputs_with: tuple[tuple[str, tuple[str, ...]], ...] = ()
     outputs_turns: int = 0
+    # The tools (wire names) of a ``gpu:scgpt`` server that need its GPU; its other tools run in a CPU job
+    # (scgpt_compare reads the annotation's table and draws figures). Empty: every tool gets the GPU.
+    gpu_tools: tuple[str, ...] = ()
 
     def planner_name(self, wire_name: str) -> str:
         return self.prefix + (self.aliases or {}).get(wire_name, wire_name)
+
+    def needs_gpu(self, wire_name: str) -> bool:
+        """Whether a call of this tool is placed on a GPU (``runs_on: gpu:scgpt``, and a GPU tool)."""
+        return self.runs_on == "gpu:scgpt" and (not self.gpu_tools or wire_name in self.gpu_tools)
 
     def identity(self) -> dict:
         return {key: getattr(self, key) for key in
@@ -195,7 +202,7 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
     servers, names, tool_names, skills = [], set(), set(), set()
     required = {"name", "version", "release_tag", "image", "entrypoint", "skill", "runs_on", "tools_file", "tools_sha256"}
     optional = {"adapter", "prefix", "timeout", "resources", "aliases", "settings_env", "report", "lookups",
-                "outputs"}
+                "outputs", "gpu_tools"}
     for row in cfg["servers"]:
         if not isinstance(row, dict) or not required <= row.keys() or row.keys() - required - optional:
             raise ValueError("Invalid MCP server fields")
@@ -295,10 +302,17 @@ def load_servers(path: Path | None = None) -> tuple[Server, ...]:
                     or any(type(v) is not int or v <= 0 for v in value[:2])
                     or not isinstance(value[2], str) or not re.fullmatch(r"\d{2,3}:[0-5]\d:[0-5]\d", value[2])):
                 raise ValueError("Invalid MCP resource override")
+        gpu_tools = row.get("gpu_tools", [])
+        if (not isinstance(gpu_tools, list) or any(not isinstance(name, str) for name in gpu_tools)
+                or len(set(gpu_tools)) != len(gpu_tools) or (gpu_tools and row["runs_on"] != "gpu:scgpt")):
+            raise ValueError("Invalid MCP gpu_tools")
+        if set(gpu_tools) - {tool["name"] for tool in entries}:
+            raise ValueError("Unknown MCP gpu_tools tool")
         after, outputs, at, together, turns = _standard_outputs(
             row.get("outputs"), {tool["name"] for tool in entries}, row.get("report", ""))
         data = {key: value for key, value in row.items() if key not in {"tools_file", "outputs"}}
         data["lookups"] = tuple(lookups)
+        data["gpu_tools"] = tuple(gpu_tools)
         data["outputs_after"], data["outputs"], data["outputs_at"] = after, outputs, at
         data["outputs_with"], data["outputs_turns"] = together, turns
         servers.append(Server(**data, tools=tuple(entries)))
@@ -518,7 +532,7 @@ def build_mcp_tools(executor: Any, environment_tool: Any, *, existing_names=(),
                         extra["_mcp_model"] = prepared.context["model_binding"]
                     with (prepared.around() if prepared.around is not None else contextlib.nullcontext()):
                         out = environment_tool.executor(
-                            {"skill": s.skill, "command": command}, ctx, _mcp_server=s,
+                            {"skill": s.skill, "command": command}, ctx, _mcp_server=s, _mcp_tool=e["name"],
                             _resources=(s.resources or {}).get(e["name"]), _tool_cache=prepared.tool_cache,
                             **extra)
                     if out.get("status") != "ok":

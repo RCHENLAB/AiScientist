@@ -159,3 +159,16 @@ def test_names_a_retigene_rag_tool(text):
 ])
 def test_names_no_retigene_rag_tool(text):
     assert not rr.names_retigene_tool(text)
+
+
+def test_the_mechanism_a_message_names():
+    """retigene-rag 0.0.11's gene-mechanism table: the mechanisms besides haploinsufficiency, whose gene
+    list stays the curation's."""
+    from aiscientist.agents.request_router import mechanism_of, names_retigene_tool
+    assert mechanism_of("Which genes act through a dominant-negative effect?") == "dominant negative"
+    assert mechanism_of("gain-of-function variants of RHO") == "gain of function"
+    assert mechanism_of("loss of CRX function, then a dominant negative allele") == "loss of function"
+    assert mechanism_of("哪些基因是功能获得机制？") == "gain of function"
+    assert mechanism_of("Which genes are haploinsufficient?") == ""
+    assert mechanism_of("weight gain and amorphous deposits") == ""
+    assert names_retigene_tool("Use find_mechanisms for CRX") and names_retigene_tool("build_mechanism_table")

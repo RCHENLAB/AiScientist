@@ -3,14 +3,14 @@
   "servers": [
     {
       "name": "atlas-expression-exploration",
-      "version": "0.0.4",
-      "release_tag": "atlas-expression-exploration-v0.0.4",
-      "image": "docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf",
+      "version": "0.0.5",
+      "release_tag": "atlas-expression-exploration-v0.0.5",
+      "image": "docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52",
       "entrypoint": "atlas-expression-exploration-mcp",
       "skill": "explore-atlas-expression-with-aiscientist-mcp",
       "runs_on": "hpc:atlas-expression",
-      "tools_file": "mcp/atlas-expression-exploration-0.0.4.tools.json",
-      "tools_sha256": "8874ebabca12a0372988692fcf40598922c2d4e47b9ebe19236e3cf4e77deaeb",
+      "tools_file": "mcp/atlas-expression-exploration-0.0.5.tools.json",
+      "tools_sha256": "2660455bcfc670e23ce3dd97d60f9e61db4f5f60cf117ccd54a76122e7e4a2b0",
       "adapter": "atlas-expression",
       "aliases": {
         "write_report": "atlas_write_report",
@@ -393,14 +393,14 @@
     },
     {
       "name": "scgpt-annotation",
-      "version": "0.0.3",
-      "release_tag": "scgpt-annotation-v0.0.3",
-      "image": "docker://ghcr.io/lijinbio/mcp-scgpt-annotation@sha256:7ee18dc0df9f11ebc4cb9cc9ec417d99c2a94b1f664fe3561f78e88b0a954df9",
+      "version": "0.0.4",
+      "release_tag": "scgpt-annotation-v0.0.4",
+      "image": "docker://ghcr.io/lijinbio/mcp-scgpt-annotation@sha256:70832095d65c0e7c2292529d47d6774705b18b0be236d36f88851de5f2b8c171",
       "entrypoint": "scgpt-annotation-mcp",
       "skill": "annotate-cells-with-scgpt-mcp",
       "runs_on": "gpu:scgpt",
-      "tools_file": "mcp/scgpt-annotation-0.0.3.tools.json",
-      "tools_sha256": "de3b7d71a27ab7c83f81b08bb849a1122d9307365ece4bc8b0c5d3849ac90103",
+      "tools_file": "mcp/scgpt-annotation-0.0.4.tools.json",
+      "tools_sha256": "e67e023970d736c42ec05b51affb6e7f32ac28126b7bc161fc9de7feb53f4a7a",
       "adapter": "analysis",
       "prefix": "mcp_",
       "timeout": 15000,
@@ -410,11 +410,25 @@
           48,
           "01:00:00"
         ],
+        "scgpt_compare": [
+          4,
+          32,
+          "00:30:00"
+        ],
         "scgpt_job_status": [
           1,
           4,
           "00:15:00"
         ]
+      },
+      "gpu_tools": [
+        "scgpt_annotate"
+      ],
+      "outputs": {
+        "after": "scgpt_annotate",
+        "steps": {
+          "scgpt_compare": "Compare the labels with the query's clusters and marker genes"
+        }
       },
       "settings_env": [
         "SCGPT_MODEL_DIR",
@@ -459,14 +473,14 @@
     },
     {
       "name": "retigene-rag",
-      "version": "0.0.10",
-      "release_tag": "retigene-rag-v0.0.10",
-      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:f0d8fa552f66c7bf2802bea3da8e8b8743ae540f8fad0a25c748ec86ab86b909",
+      "version": "0.0.12",
+      "release_tag": "retigene-rag-v0.0.12",
+      "image": "docker://ghcr.io/lijinbio/mcp-retigene-rag@sha256:929fc30828a92bfe8e69c2e3a9e7299320818333a61e5d7384a363768eeed686",
       "entrypoint": "retigene-rag-mcp",
       "skill": "query-retigene-papers-with-aiscientist-mcp",
       "runs_on": "hpc:literature",
-      "tools_file": "mcp/retigene-rag-0.0.10.tools.json",
-      "tools_sha256": "4eed4662cd445b0ece55783ef209749fcf680e13c107ec05da372041da5fca03",
+      "tools_file": "mcp/retigene-rag-0.0.12.tools.json",
+      "tools_sha256": "9e779d29e50698521fb3e663e39702722ffa73f726b872ddcc456609fec05ebe",
       "adapter": "retigene",
       "aliases": {
         "write_report": "retigene_write_report"
@@ -492,7 +506,9 @@
         "search_passages",
         "read_passage",
         "get_genes",
-        "get_evidence"
+        "get_evidence",
+        "find_mechanisms",
+        "get_mechanism_evidence"
       ],
       "timeout": 3600,
       "resources": {
@@ -565,6 +581,21 @@
           2,
           16,
           "00:30:00"
+        ],
+        "find_mechanisms": [
+          2,
+          16,
+          "00:30:00"
+        ],
+        "get_mechanism_evidence": [
+          2,
+          16,
+          "00:30:00"
+        ],
+        "build_mechanism_table": [
+          2,
+          16,
+          "01:00:00"
         ]
       }
     }

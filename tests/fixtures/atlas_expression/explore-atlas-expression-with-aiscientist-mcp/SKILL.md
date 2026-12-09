@@ -11,7 +11,7 @@ metadata:
   tags: "scrna-seq, snrna-seq, gene-expression, mcp, scanpy, dot-plot, violin-plot, umap, cell-atlas, retina"
   tested-with: "aiscientist-mcp common 0.0.2, atlas-expression-exploration 0.0.2 (conda), 0.0.3 (image) and 0.0.4 (image, with common 0.0.4, on the full atlas), mcp 2.3.0, scanpy 1.12.5, anndata 0.13.4, Python 3.13.18, Claude Code 2.1.309"
   compute: "full-atlas step with server 0.0.4: Slurm job, 4 CPUs, 2.2 GB peak, 8 min for 3.18M nuclei (0.0.2 loaded the atlas whole: 218 GiB peak, 10.5-12.5 min); plot and report calls 5-9 min each from a conda env on a network filesystem (mostly server start and imports), 9-19 s each in the image on a 40,000-nucleus subset"
-  image: "docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf"
+  image: "docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52"
   cpus: "4"
   mem_gb: "32"
   time_limit: "04:00:00"
@@ -134,7 +134,7 @@ With `--containall` the settings of §2 pass as `APPTAINERENV_<name>`, and each 
 container, so use `AISCI_EXECUTOR=inline` inside a Slurm job:
 
 ```bash
-apptainer pull mcp-atlas-expression-exploration_0.0.4.sif docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf
+apptainer pull mcp-atlas-expression-exploration_0.0.4.sif docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52
 export APPTAINERENV_ATLAS_H5AD=/path/to/atlas.h5ad APPTAINERENV_AISCI_DATA_DIR=/path/to/data/aiscientist-mcp APPTAINERENV_AISCI_EXECUTOR=inline
 S="apptainer exec --containall --bind /path/to mcp-atlas-expression-exploration_0.0.4.sif aiscientist-mcp --server atlas-expression-exploration-mcp"
 $S tools

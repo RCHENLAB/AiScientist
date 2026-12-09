@@ -233,9 +233,10 @@ def test_approving_a_saved_plan_keeps_the_budget_answer_on_its_run(lab_gateway, 
     rid, _, _, _ = _show(conn)
     seen = []
 
-    async def restage(c, decisions, say, emit):
+    async def restage(c, decisions, say, emit, include_reads=False):
         run = c.active_run
         seen.append((run.budget_ack, run.budget_tz))
+        return {}
 
     monkeypatch.setattr(gw, "_restage_server_data", restage)
     _reply(conn, "approve", run_id=rid, budget_ack=True, tz="America/Los_Angeles")

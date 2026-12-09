@@ -233,12 +233,12 @@ the reason logged, and the skill still loads as guidance.
 
 ### The pinned registry release
 
-`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.16`,
+`configs/skills_registry.json` pins `lijinbio/aiscientist-skills` release `v0.2.20`,
 the published migration release paired with the seven analysis MCP image pins.
 A branch name such as `main`
 is refused. The config also lists the tiers to load (`core`, `verified` and `community`)
 and the releases root. Community remains enabled using the existing tier mechanism:
-`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.16 and is not promoted
+`explore-atlas-expression-with-aiscientist-mcp` is community in v0.2.20 and is not promoted
 locally. Each key has an `AISCIENTIST_SKILLS_REGISTRY_<KEY>` override.
 Updating skills means changing the tag and installing the release.
 
@@ -260,8 +260,8 @@ The folder is outside git (`.gitignore`), and an app release never ships or dele
 server `deploy/deploy_skills.sh` installs it; a development checkout that needs skills downloads it:
 
 ```bash
-gh release download v0.2.16 -R lijinbio/aiscientist-skills -D skills/releases/0.2.16
-(cd skills/releases/0.2.16 && sha256sum -c SHA256SUMS)   # leave the zip packed
+gh release download v0.2.20 -R lijinbio/aiscientist-skills -D skills/releases/0.2.20
+(cd skills/releases/0.2.20 && sha256sum -c SHA256SUMS)   # leave the zip packed
 ```
 
 The loader checks `SHA256SUMS` against `catalog.json`, the bundle or every skill zip, and every
@@ -443,8 +443,8 @@ cannot run.
 
 ## Atlas expression MCP bridge
 
-The v0.2.16 bundle SHA-256 is
-`10e27682b6d1a532a60f630291aff622ace0adcfceaedb6d8eff0994aaf54a6a`.
+The v0.2.20 bundle SHA-256 is
+`b2c7447f511d4d3eb3e8af3443982e4dc572b0641dbd3ac70d21c93cee436514`.
 Install the three release assets and verify `SHA256SUMS` as above. The loader
 continues to verify the entire release before exposing skills; no analysis code
 or unverified copy of the skill is bundled into AiScientist.
@@ -502,7 +502,7 @@ The platform supplies these resources internally, outside the tool JSON schema.
 There is no nested Slurm submission or gateway fallback. Plot/report calls read the
 small `query.h5ad`, and do not reload the full atlas. The CLI timeout covers the
 four-hour job. The image is pinned to
-`docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf`.
+`docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52`.
 Image provisioning and the server's first HGNC download require deployment
 network access. The HGNC table is kept in the user's tool cache on HPC3,
 `envs/tool-cache/<hpc-user>/atlas-expression/` (`AISCIENTIST_TOOL_CACHE`, bound
@@ -536,7 +536,7 @@ path. The collector also saves
 for other oversized responses. Stdout stays below the executor's 20,000-character
 limit and is removed from the parsed tool response.
 
-The Atlas schemas are the MCP `tools/list` of its pinned 0.0.4 release. The analysis
+The Atlas schemas are the MCP `tools/list` of its pinned 0.0.5 release. The analysis
 adapter additionally supports the seven migrated domains, including scGPT GPU jobs
 and contained CPU execution for native `inprocess` declarations. Model-backed tools
 use the selected session model through the guarded gateway relay; provider credentials

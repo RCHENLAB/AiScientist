@@ -26,7 +26,9 @@ SCGPT_REFACTOR=/absolute/shared/scGPT_refactor
 
 The `scgpt-annotation` catalog entry must allow these exact names in `settings_env`.
 Model-provided arguments cannot select an executable or an arbitrary model directory.
-`AISCIENTIST_SCGPT_GRES` still controls the gateway's GPU allocation preference.
+`AISCIENTIST_SCGPT_GRES` still controls the gateway's GPU allocation preference. Only
+`scgpt_annotate` gets a GPU (the entry's `gpu_tools`); `scgpt_compare`, which compares the
+labels with the query's clusters and marker genes, and `scgpt_job_status` run in CPU jobs.
 
 Stage large assets through the cluster's transfer node. Image pulls and inference run in
 Slurm compute allocations, including `--nv` for GPU inference. The former app-owned image

@@ -203,7 +203,7 @@ def make_run_in_environment_tool(executor: Any,
         return result
 
     def _exec(args: dict[str, Any], ctx: HarnessContext, *,
-              _mcp_server: Any = None, _resources: tuple | None = None,
+              _mcp_server: Any = None, _mcp_tool: str = "", _resources: tuple | None = None,
               _tool_cache: bool = False, _read_only: tuple = (),
               _mcp_model: Any = None) -> dict[str, Any]:
         import hashlib
@@ -252,7 +252,10 @@ def make_run_in_environment_tool(executor: Any,
             # Only the pinned registry selects placement/reference mounts. These options
             # are absent from the planner's tool schema and cannot come from its arguments.
             from ..mcp_analysis import setting_paths
-            cache.update(gpu=_mcp_server.runs_on == "gpu:scgpt",
+            # A gpu:scgpt server's tools that need no GPU (its gpu_tools say which) run in a CPU job.
+            needs_gpu = getattr(_mcp_server, "needs_gpu", None)
+            cache.update(gpu=(needs_gpu(_mcp_tool) if needs_gpu is not None
+                              else _mcp_server.runs_on == "gpu:scgpt"),
                          extra_ro_binds=setting_paths(_mcp_server))
         from ..mcp_model import model_files, run_with_model
         platform_files = model_files(_mcp_model)

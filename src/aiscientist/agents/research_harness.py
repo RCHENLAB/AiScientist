@@ -76,7 +76,8 @@ def server_notes(tools: Iterable[Any], *, reader: bool = False) -> str:
 
     A note holds for every tool of its server (how its tools run, where their outputs go), so it is
     stated once per request instead of in each tool's description; seven analysis servers share one
-    note, which is written once with their names. ``reader``: ``read_tool_source`` is offered, so
+    note, which is written once with their names (a server that adds a sentence to it, such as its
+    standard outputs, gets a line with the sentence only). ``reader``: ``read_tool_source`` is offered, so
     the block also says that it returns an MCP tool's full documentation. ``""`` when no offered
     tool has a note."""
     by_note: dict[str, list[str]] = {}
@@ -90,13 +91,26 @@ def server_notes(tools: Iterable[Any], *, reader: bool = False) -> str:
             servers.append(server)
     if not by_note:
         return ""
+    # A note that adds to a note other servers share (scgpt-annotation's standard outputs after the
+    # analysis servers' note): its servers are named on the shared line, and only the addition gets a
+    # line of its own, so the shared note is still written once.
+    additions: list[tuple[list[str], str]] = []
+    for note in sorted(by_note, key=len, reverse=True):
+        base = next((other for other in sorted(by_note, key=len) if other != note and note.startswith(other)
+                     and note[len(other):][:1].isspace()), None)
+        if base is None:
+            continue
+        servers = by_note.pop(note)
+        by_note[base].extend(server for server in servers if server not in by_note[base])
+        additions.append((servers, note[len(base):].strip()))
     head = ("Server notes. A tool whose description starts with `MCP <server>:` runs on that MCP "
             "server, and its server's note below holds for every call of it.")
     if reader:
         head += (" Its description is the short part of the server's documentation; "
                  "`read_tool_source(tool=...)` returns the full page (every parameter, the outputs, "
                  "the known limits).")
-    return "\n".join([head, *(f"- {', '.join(servers)}: {note}" for note, servers in by_note.items())])
+    return "\n".join([head, *(f"- {', '.join(servers)}: {note}" for note, servers in by_note.items()),
+                      *(f"- {', '.join(servers)}: {addition}" for servers, addition in reversed(additions))])
 
 
 _NUDGE = (

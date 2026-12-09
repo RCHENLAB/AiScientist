@@ -1,7 +1,7 @@
 ---
 name: scgpt_annotation
 description: scGPT foundation-model per-cell annotation for a .h5ad — transfers reference cell-type labels + calibrated confidence to every cell, AND independently cross-validates ANY existing celltype/majorclass labels the data already carries. Use for scGPT / .sif / foundation-model annotation, per-cell labelling, OR an independent second-opinion check of a dataset's existing cell-type labels.
-tools: mcp_scgpt_annotate, mcp_run_scanpy_qc, mcp_run_clustering, mcp_run_de, run_code
+tools: mcp_scgpt_annotate, mcp_scgpt_compare, mcp_run_scanpy_qc, mcp_run_clustering, mcp_run_de, run_code
 ---
 
 # scGPT Per-Cell Annotation & Cross-Validation Protocol
@@ -19,7 +19,7 @@ not ground truth**.
 |---|---|
 | **Input** | one AnnData `.h5ad` (scRNA-seq query), passed **as-is** — may already carry a `celltype` / `majorclass` label column |
 | **Output** | `data/scgpt_predictions.csv` (per-cell label + confidence, **one row per RAW-upload cell, indexed by barcode**) + an independent Leiden clustering + cross-validation tables + figures |
-| **Engine** | **scGPT** — a pretrained gene/expression transformer — run via `mcp_scgpt_annotate` as a **short-lived GPU Apptainer batch job** (the scGPT `.sif` image); the scanpy structure/figure steps (`mcp_run_scanpy_qc` / `mcp_run_clustering` / `mcp_run_de` / `run_code`) run separately |
+| **Engine** | **scGPT** — a pretrained gene/expression transformer — run via `mcp_scgpt_annotate` as a **short-lived GPU Apptainer batch job** (the scGPT `.sif` image); `mcp_scgpt_compare` checks the labels in a CPU job; the scanpy structure steps (`mcp_run_scanpy_qc` / `mcp_run_clustering` / `mcp_run_de`) run separately |
 | **Not for** | marker-based cluster naming *without* a foundation model (use the `celltype_annotation` skill), or any non-`.h5ad` query |
 
 > **How to read the "parameters" in each step.** Two kinds of knob feed this pipeline, and this
@@ -40,12 +40,12 @@ not ground truth**.
 
 | # | Step | Tool / skill | 🔬 Key agent-chosen params | Output |
 |---|------|--------------|----------------------------|--------|
-| 1 | **Annotate every cell (scGPT)** | `mcp_scgpt_annotate` | none — pass the query **as-is** (no pre-norm/HVG) | `data/scgpt_predictions.csv` |
+| 1 | **Annotate every cell (scGPT)** | `mcp_scgpt_annotate` | none — pass the query **as-is** (no pre-norm/HVG) | `data/scgpt_predictions.csv` + UMAP by label and by confidence |
 | 2 | **QC the dataset** *(for the independent yardstick, not for scGPT)* | `mcp_run_scanpy_qc` | QC thresholds *(agent-chosen)* | filtered analysis `adata` |
 | 3 | **Cluster independently** | `mcp_run_clustering` | neighbors / Leiden resolution / UMAP *(agent-chosen)* | Leiden clusters + UMAP |
 | 4 | **Marker genes per cluster** | `mcp_run_de` | DE grouping *(agent-chosen)* | per-cluster markers |
-| 5 | **Cross-validate the scGPT labels** ⚑ | `run_code` (adapt `crossvalidate_scgpt_vs_leiden` template) | merge **by barcode** | confusion tables + agreement % + confidence dist |
-| 6 | **Figures** | `run_code` / scanpy plotting | canonical markers to violin *(agent-chosen)* | UMAPs + confidence dist + marker violins |
+| 5 | **Cross-validate the scGPT labels** ⚑ | `mcp_scgpt_compare` (same `analysis_id`) | reference columns, canonical markers *(agent-chosen)* | confusion tables + agreement + confidence by group + marker dot plot |
+| 6 | **Figures** | drawn by steps 1, 3 and 5 | — | UMAPs + heatmap + confidence by group + marker dot plot |
 
 > Plan these as **distinct agenda steps**. Step 1 is the annotation; Steps 2–4 build a **data-driven
 > structure that does NOT depend on the scGPT labels**; Steps 5–6 **check** scGPT against that
@@ -58,9 +58,9 @@ scGPT does exactly one thing: give every cell a reference-atlas label + confiden
 Everything after it exists to **check** that label, not to produce it:
 - **Steps 2–4** (QC → Leiden → markers) build structure derived **purely from the data**, independent
   of the scGPT labels — an unbiased yardstick.
-- **Step 5** compares the scGPT labels against that Leiden structure **AND**, when the file already
-  carries a `celltype`/`majorclass` column, **directly against those existing labels** — agreement %,
-  per-label confidence, and the populations where scGPT **disagrees** or is **low-confidence**.
+- **Step 5** compares the scGPT labels **directly against the existing labels** when the file already
+  carries a `celltype`/`majorclass` column, else against Leiden clusters computed on the query — agreement,
+  per-group confidence, and the populations where scGPT **disagrees** or is **low-confidence**.
 - A **pre-annotated** `.h5ad` does **NOT** disqualify this pipeline — it is *exactly* the
   cross-validation case: scGPT is the independent foundation-model second opinion on those labels.
   Do **not** swap in marker-only naming just because labels already exist.
@@ -181,62 +181,53 @@ output, not fabricated.
 <details>
 <summary><b>Step 5 · Cross-validate the scGPT labels</b> — the core check ⚑ <i>merge by barcode</i></summary>
 
-**What.** Adapt the reference template **`crossvalidate_scgpt_vs_leiden`** (via `run_code`) to compare
-the scGPT per-cell labels against, **for each reference column available**: **(a)** the independent
-Leiden clusters, and **(b)** — when the file carries a `celltype`/`majorclass` column — the **existing
-labels directly**. For each it writes a **confusion table** (reference × scGPT-label) + a per-group
-**agreement / purity** summary, plus the scGPT **confidence distribution** flagging low-confidence
-cells / populations.
+**What.** `mcp_scgpt_compare` with the `analysis_id` of Step 1 (a CPU job) compares the scGPT per-cell
+labels with, **for each reference column**: the `celltype`/`majorclass` column(s) the file carries (named
+in `reference`), or — when it carries none — **Leiden clusters computed on the query**. For each it writes a
+**confusion table** (reference × scGPT label) and a heatmap, and returns the agreement (majority
+agreement, adjusted Rand index, normalised mutual information), each group's **top label, purity and
+median confidence**, and the groups below 50% purity. It also draws the reference and the labels side by
+side on the same UMAP, the **confidence by reference group**, and a **dot plot of marker genes** by
+predicted label: the canonical markers passed in `markers`, or the top genes of each reference group.
 
 **Why / ⚑ honesty.** **The two cell sets DIFFER.** scGPT labelled **every RAW cell** (Step 1); QC
-dropped some (Step 2), so the prediction CSV has **MORE** rows than the QC'd `adata` (e.g. 11,977
-predictions vs 11,970 cells). **MERGE BY BARCODE, never by row position.** A positional merge — or
-assigning a length-N prediction column onto an M-cell `adata` — raises a pandas alignment error and the
-**whole step fails**; this is **the single most common way this pipeline stalls**. The same barcode
-alignment applies to the Leiden **and** the majorclass/celltype comparison.
+dropped some (Step 2). `mcp_scgpt_compare` joins the predictions to the query **by barcode** itself.
+Comparing with the Step-3 Leiden clusters of the QC'd `adata` needs `run_code` (the
+`crossvalidate_scgpt_vs_leiden` template); there, **merge by barcode, never by row position**: a
+positional merge raises a pandas alignment error and the step fails.
 
-**🔬 Agent-chosen:** adapt the CONFIG / column names / thresholds to THIS dataset's CSV.
+**🔬 Agent-chosen:** the reference column(s), and the canonical markers of the expected types.
 
-**What runs** — the barcode-safe merge from the template (adapt it; do **not** hand-roll the merge):
+**What runs:**
 ```
-# fetch: read_skill_reference("crossvalidate_scgpt_vs_leiden", file="reference.py"); execute via run_code
-pred = pd.read_csv(".../data/scgpt_predictions.csv").set_index("index")
-adata.obs["scgpt_pred"] = pred["predictions"].reindex(adata.obs_names)   # align BY BARCODE
-adata.obs["scgpt_conf"] = pred["confidence"].reindex(adata.obs_names)    # (or obs_names.intersection)
-# → confusion(reference × scGPT) for Leiden AND for any existing majorclass/celltype
-#   + per-group agreement/purity + the scGPT confidence distribution
+mcp_scgpt_compare(analysis_id=<Step 1's>, reference=["majorclass"],
+                  markers={"Rod": ["RHO", "GNAT1"], "Muller glia": ["RLBP1", "GLUL"], ...})
+# → tables/scgpt_vs_<column>_confusion.csv, figures/scgpt_vs_<column>_heatmap.png,
+#   figures/scgpt_umap_vs_<column>.png, figures/scgpt_confidence_by_<column>.png,
+#   figures/scgpt_marker_dotplot.png, tables/scgpt_comparison.json
 ```
 
-**✅ Verify this step:** the merge is **by barcode** (`reindex` on `obs_names` / `obs_names.intersection`),
-**NOT** row order · **no** length-N-onto-M-cells column assignment · an existing `celltype`/`majorclass`
-column, if present, is compared **directly** (agreement %) — not ignored · low-confidence cells /
-populations are **flagged**.
+**✅ Verify this step:** an existing `celltype`/`majorclass` column, if present, is compared **directly** —
+not ignored · low-agreement groups and low-confidence labels are **named** · a reference coarser than
+the model's labels (major classes against subtypes) is read row by row in the heatmap, not by purity
+alone.
 
-<sub>Source: `preset_pipelines/scgpt_annotation/SKILL.md` (step 5 + ⚑ callout) + skill `crossvalidate-scgpt-vs-leiden` (`scripts/reference.py`)</sub>
+<sub>Source: `preset_pipelines/scgpt_annotation/SKILL.md` (step 5 + ⚑ callout) + the `scgpt-annotation` MCP server's comparison tool (`mcp_scgpt_compare`)</sub>
 </details>
 
 <details>
 <summary><b>Step 6 · Figures</b> — make the agreement (and the disagreement) visible</summary>
 
-**What.** Produce: a **UMAP coloured by scGPT predictions** AND **by Leiden cluster**, the **confidence
-distribution**, and **violins of canonical markers** for the predicted types.
+**What.** The figures come with the steps that compute them: the **UMAP coloured by scGPT label** and
+**by confidence** with Step 1, the **UMAP by Leiden cluster** with Step 3, and the heatmap, the side-by-side
+UMAP, the **confidence by reference group** and the **marker dot plot** with Step 5.
 
-**Why.** Lets a reader see the agreement at a glance (do the scGPT labels tile the Leiden UMAP
+**Why.** Lets a reader see the agreement at a glance (do the scGPT labels tile the reference groups
 cleanly?), where confidence is low, and whether the predicted types' **canonical markers actually
 express** — a direct data check on the labels.
 
-**🔬 Agent-chosen:** which canonical markers to violin (for the predicted types) — *(agent-chosen per
-study)*.
-
-**What runs** — the figures are produced via `run_code` / scanpy plotting on the **barcode-merged**
-`adata` (the SKILL lists the figures, not a fixed command):
-- UMAP × scGPT prediction, UMAP × Leiden cluster
-- scGPT confidence distribution
-- canonical-marker violins for the predicted types
-
-**✅ Verify this step:** all four figure kinds are present · the markers shown are the **canonical
-markers for the PREDICTED types** · figures are drawn on the **barcode-merged** `adata` (Step 5), not on
-a mis-aligned join.
+**✅ Verify this step:** the UMAPs, the heatmap, the confidence by group and the marker dot plot are
+present · the markers shown are the **canonical markers for the PREDICTED types** when they were passed.
 
 <sub>Source: `preset_pipelines/scgpt_annotation/SKILL.md` (step 6)</sub>
 </details>
@@ -260,7 +251,7 @@ a written report is one `write_report` step, last, planned only when the request
 **scGPT** pretrained gene/expression transformer — Route C: a short-lived `gpu:1` **Apptainer batch
 job** on HPC3, orchestrated by `gateway/scgpt_job`, with `scgpt`/`torch` living only in the image ·
 **scanpy** QC / neighbors–Leiden–UMAP / DE for the independent, data-driven structure · **barcode-safe
-cross-validation** via the `crossvalidate_scgpt_vs_leiden` reference template. Deployment details:
+cross-validation** with `mcp_scgpt_compare` (the method of the `crossvalidate_scgpt_vs_leiden` skill). Deployment details:
 [`deploy/scgpt/README.md`](../../deploy/scgpt/README.md).
 
 <sub>This protocol's tool-call and merge excerpts are drawn from the cited SKILL and source files —

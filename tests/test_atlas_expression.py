@@ -17,7 +17,7 @@ ATLAS_TOOLS = {_SERVER.planner_name(entry["name"]): entry["inputSchema"] for ent
 
 FIXTURE = Path(__file__).parent / "fixtures" / "atlas_expression"
 IMAGE = ("docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration@sha256:"
-         "725b31a8cc4f19472144bd6058d9736823718a753a3edf68b1e279f497a6fbaf")
+         "e54a3fc5d25e48c5095bd777dbe89b5ad58916c6d0f4dafa0146a31eb3b9ba52")
 GENES = "LRAT, CRALBP, rho, ABCR"
 RESOLUTION = [
     {"query": "LRAT", "atlas_gene": "LRAT", "method": "exact"},
@@ -117,7 +117,8 @@ def test_obs_roles_missing_role_takes_the_files_matching_column(tmp_path, monkey
 
 
 # The text and category columns of the HECA v2026.11.1 files whose names differ from the server's
-# defaults, with their category counts, read from the files on HPC3.
+# defaults, with their category counts, read from the files on HPC3 (the staging stand-in v2026.11.2
+# keeps every category list, so the chooser picks the same there).
 HECA_OBS = {
     "HRCA_scRNA": ({"age": 30, "donor": 20, "gender": 3, "group1": 21, "group2": 8, "group3": 14,
                     "majorclass": 10, "race": 5, "sampleid": 51, "tissue": 3},
@@ -130,24 +131,26 @@ HECA_OBS = {
                    ["majorclass", "sanes_cell_type", "tissue", "donorid"]),
     "Lens_scRNA": ({"age": 11, "cell_type": 6, "dataset": 1, "donorid": 11, "race": 4, "sampleid": 11,
                     "sex": 2, "technology": 1, "tissue": 1},
-                   ["dataset", "cell_type", "tissue", "donorid"]),
+                   ["", "cell_type", "", "donorid"]),
     "Lens_snRNA": ({"age": 24, "cell_type": 6, "dataset": 2, "donorid": 31, "race": 5, "sampleid": 32,
                     "sanes_cell_type": 6, "sex": 3, "technology": 1, "tissue": 1},
-                   ["technology", "cell_type", "tissue", "donorid"]),
+                   ["", "cell_type", "", "donorid"]),
     "RPEChoroid_scRNA": ({"Age": 31, "Chemistry": 4, "Donor": 65, "Ethnicity": 3, "Gender": 3,
                           "Region": 4, "Tissue": 6, "majorclass": 15, "sampleid": 92, "subclass": 27},
                          ["majorclass", "subclass", "Tissue", "Donor"]),
     "RPEChoroid_snRNA": ({"Donor": 53, "Region": 2, "Tissue": 1, "batch": 6, "celltype": 50,
                           "majorclass": 17, "sample": 82, "sampleid": 82},
-                         ["majorclass", "celltype", "Tissue", "Donor"]),
+                         ["majorclass", "celltype", "Region", "Donor"]),
 }
 
 
 @pytest.mark.parametrize("name", sorted(HECA_OBS))
 def test_obs_roles_on_the_heca_files_columns(tmp_path, monkeypatch, capsys, name):
     # A file without a cell-type column never gets a sample, donor or demographic column as its
-    # cell types (HRCA_scRNA: group1, not its 51 sample ids); Lens has no class column, so its
-    # class is a column with one or two values, which only pools the file's cells.
+    # cell types (HRCA_scRNA: group1, not its 51 sample ids). The lens files have no class column
+    # and one tissue: class and region are left empty (the server then draws no dot plot by class
+    # and says so), never `dataset` or `technology`, one value in Lens_scRNA, which groups nothing.
+    # RPEChoroid_snRNA's Tissue has one value, so its region is Region.
     columns, expected = HECA_OBS[name]
     cols, _ = _obs_roles(tmp_path, monkeypatch, capsys, list(columns), name + "_allcells.h5ad",
                          categories=columns)
@@ -155,21 +158,53 @@ def test_obs_roles_on_the_heca_files_columns(tmp_path, monkeypatch, capsys, name
 
 
 def test_obs_roles_never_take_sample_columns_for_cell_roles(tmp_path, monkeypatch, capsys):
-    with pytest.raises(SystemExit, match="four distinct"):
+    with pytest.raises(SystemExit, match="none of them can be the cell type, which the Atlas server needs"):
         _obs_roles(tmp_path, monkeypatch, capsys, ["majorclass", "tissue", "donor", "sampleid", "age"],
                    categories={"majorclass": 5, "tissue": 2, "donor": 9, "sampleid": 40, "age": 30})
 
 
-def test_obs_roles_unnamed_annotations_fill_by_category_count(tmp_path, monkeypatch, capsys):
-    # No name hints at all: class and region take the fewest categories, cell type and donor the most.
-    cols, _ = _obs_roles(tmp_path, monkeypatch, capsys, ["a", "b", "c", "d"],
-                         categories={"a": 3, "b": 40, "c": 1, "d": 12})
-    assert cols == ["c", "b", "a", "d"]
+def test_obs_roles_unnamed_annotations_give_only_the_required_roles(tmp_path, monkeypatch, capsys):
+    # No name hints at all: cell type and donor take the most categories; an unnamed column is no
+    # evidence of a class or a region, so those two are left out rather than filled.
+    cols, err = _obs_roles(tmp_path, monkeypatch, capsys, ["a", "b", "c", "d"],
+                           categories={"a": 3, "b": 40, "c": 1, "d": 12})
+    assert cols == ["", "b", "", "d"]
+    assert "class=(none: left out), cell type=b, region=(none: left out), donor=d" in err
 
 
 def test_obs_roles_too_few_columns_stop_with_the_files_columns(tmp_path, monkeypatch, capsys):
-    with pytest.raises(SystemExit, match=r"Lens_scRNA_allcells.h5ad has 2 .*\((sampleid, tissue|tissue, sampleid)\).*four distinct"):
+    with pytest.raises(SystemExit, match=r"Lens_scRNA_allcells.h5ad has 2 .*\((sampleid, tissue|tissue, sampleid)\)"
+                                          r"; none of them can be the cell type, which"):
         _obs_roles(tmp_path, monkeypatch, capsys, ["tissue", "sampleid"], "Lens_scRNA_allcells.h5ad")
+
+
+def test_obs_roles_lens_file_leaves_class_and_region_out(tmp_path, monkeypatch, capsys):
+    # RCHENLAB/AiScientist#179 (production run P4 on Lens_scRNA): the class-level dot plot was
+    # grouped by `dataset`, one value. The server (0.0.5) takes the empty positions as "no column".
+    columns, _ = HECA_OBS["Lens_scRNA"]
+    cols, err = _obs_roles(tmp_path, monkeypatch, capsys, list(columns), "Lens_scRNA_allcells.h5ad",
+                           categories=columns)
+    assert ",".join(cols) == ",cell_type,,donorid"
+    assert "class=(none: left out), cell type=cell_type, region=(none: left out), donor=donorid" in err
+
+
+def test_obs_roles_never_take_a_one_value_or_technical_column(tmp_path, monkeypatch, capsys):
+    # A named column with one value is passed over for the next name; a sequencing or study column
+    # is never a cell type, however many values it has.
+    cols, _ = _obs_roles(tmp_path, monkeypatch, capsys,
+                         ["majorclass", "celltype", "cluster", "tissue", "region", "donor", "chemistry"],
+                         categories={"majorclass": 1, "celltype": 1, "cluster": 9, "tissue": 1, "region": 3,
+                                     "donor": 7, "chemistry": 40})
+    assert cols == ["", "cluster", "region", "donor"]
+    with pytest.raises(SystemExit, match="none of them can be the cell type"):
+        _obs_roles(tmp_path, monkeypatch, capsys, ["majorclass", "dataset", "technology", "donor"],
+                   categories={"majorclass": 4, "dataset": 30, "technology": 3, "donor": 7})
+
+
+def test_obs_roles_file_without_a_donor_column_stops(tmp_path, monkeypatch, capsys):
+    # The donor role takes any column left, so only a file with nothing left for it stops.
+    with pytest.raises(SystemExit, match="none of them can be the donor, which the Atlas server needs"):
+        _obs_roles(tmp_path, monkeypatch, capsys, ["celltype"], categories={"celltype": 6})
 
 
 @pytest.mark.parametrize("copied", [False, True])
@@ -401,7 +436,7 @@ def test_omitting_atlas_registration_does_not_reopen_its_shell(release, tmp_path
 
 @pytest.mark.parametrize("changes", [
     {"adapter": "json"}, {"adapter": None}, {"skill": "unrelated-skill"},
-    {"name": "other", "release_tag": "other-v0.0.4"},
+    {"name": "other", "release_tag": "other-v0.0.5"},
 ])
 def test_atlas_binding_cannot_select_a_generic_adapter(tmp_path, changes):
     from aiscientist.agents.mcp_bridge import DEFAULT_CONFIG

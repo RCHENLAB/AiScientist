@@ -1,0 +1,114 @@
+[
+  {
+    "name": "scgpt_annotate",
+    "description": "Transfer per-cell labels and confidence from an approved pretrained reference atlas using the\nvalidated scGPT harness on a GPU. This is a gene-expression transformer, not an LLM or marker\nnaming. A mouse query may use case-folded human gene names: that assumption is reported.\nIn the prior mouse-retina validation, neuronal labels agreed better than glia and vascular\nlabels; check those classes against independent markers. No model is downloaded or invented.\nThe result names two figures: the UMAP of the predicted labels and of the per-cell confidence,\non the query's own X_umap when it has one, else computed. scgpt_compare then checks the labels.\nSlurm/local returns a task to poll; inline returns when the caller's GPU allocation finishes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "model_dir": {
+          "default": "",
+          "description": "Approved reference model directory; empty uses SCGPT_MODEL_DIR.",
+          "title": "Model Dir",
+          "type": "string"
+        },
+        "dataset": {
+          "default": "",
+          "description": "Query .h5ad inside SCGPT_READ_ROOTS; empty uses SCGPT_DATASET.",
+          "title": "Dataset",
+          "type": "string"
+        },
+        "analysis_id": {
+          "default": "default",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "rerun": {
+          "default": false,
+          "title": "Rerun",
+          "type": "boolean"
+        }
+      },
+      "title": "scgpt_annotateArguments",
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "scgpt_compare",
+    "description": "Check scGPT labels against the query's own clusters or labels and marker genes, without a GPU.\nRun after scgpt_annotate COMPLETED, with the same analysis_id; cells are joined by barcode.\nPer reference column: a contingency table, the agreement (majority agreement, adjusted Rand index,\nnormalised mutual information, the groups whose cells split across labels, exact name agreement,\nwhich is rough since taxonomies name classes differently) and a heatmap; for the first column the\nUMAP of the reference beside the predicted labels and the confidence by group; a dot plot and table\nof marker genes by predicted label. Agreement with clusters is not accuracy.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "analysis_id": {
+          "default": "default",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "obs columns of the query to compare with, clusters or labels (e.g. leiden, majorclass). Empty: the columns named leiden, louvain, seurat_clusters, cluster(s), majorclass, cell_type, celltype, annotation or subclass, else Leiden clusters computed here.",
+          "title": "Reference"
+        },
+        "markers": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Marker genes by cell type, e.g. {'Rod': ['RHO', 'NRL'], 'Muller glia': ['RLBP1', 'GLUL']}. Empty: the top 3 genes of each group of the first reference column.",
+          "title": "Markers"
+        },
+        "rerun": {
+          "default": false,
+          "title": "Rerun",
+          "type": "boolean"
+        }
+      },
+      "title": "scgpt_compareArguments",
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "scgpt_job_status",
+    "description": "Poll an annotation or comparison task. COMPLETED includes predictions_csv, label counts and\nspecies provenance, or the comparison; FAILED includes the error. Do not describe a queued, failed\nor missing task as an annotation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "analysis_id": {
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "task_id"
+      ],
+      "title": "scgpt_job_statusArguments",
+      "additionalProperties": false
+    }
+  }
+]

@@ -39,7 +39,7 @@ def lab_history(lab_gateway, history, monkeypatch, tmp_path):
     monkeypatch.setattr(gw, "_dataset_description_input", lambda *a: None)
     monkeypatch.setattr(gw, "_triage_bound_datasets", lambda *a: [])
     # Keep the real bind ordering/identity resolution, without staging a scientific matrix.
-    async def admit(conn, bound, *a):
+    async def admit(conn, bound, *a, **kw):
         return bound, {}
     monkeypatch.setattr(gw, "_admit_bound_paths", admit)
     paths = [str(tmp_path / "counts.h5ad"), str(tmp_path / "panel.csv")]

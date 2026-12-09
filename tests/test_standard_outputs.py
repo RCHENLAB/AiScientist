@@ -389,3 +389,51 @@ def test_the_scientist_gets_the_rows_turns_on_the_verify_step(retigene_names, mo
     assert ResearchLab._registry_step_turns(lab, _STAGING[3]) == 0
     monkeypatch.setattr(bridge, "standard_outputs", lambda: (_ for _ in ()).throw(ValueError("bad registry")))
     assert ResearchLab._registry_step_turns(lab, _STAGING[1]) == 0
+
+
+# --- scGPT: the annotation brings its comparison (RCHENLAB/AiScientist#179, production run P7) ----------
+
+_SCGPT = ["mcp_scgpt_annotate", "mcp_scgpt_compare", "mcp_scgpt_job_status"]
+_P7 = ["**Annotate cell types with scGPT** — Run `mcp_scgpt_annotate` on the attached query and collect "
+       "the predicted labels, confidence and UMAP figures.",
+       "**Track the annotation** — Poll `mcp_scgpt_job_status` until the annotation completes."]
+
+
+def test_the_scgpt_row_adds_the_comparison_to_an_annotation_and_keeps_it_off_the_gpu():
+    scgpt, = [g for g in _groups() if g.skill == "annotate-cells-with-scgpt-mcp"]
+    assert scgpt.after == "mcp_scgpt_annotate"
+    assert [tool for tool, _, _ in scgpt.steps] == ["mcp_scgpt_compare"]
+    server, = [s for s in bridge.configured_servers() if s.name == "scgpt-annotation"]
+    assert "a plan that runs `mcp_scgpt_annotate` also runs `mcp_scgpt_compare`" in bridge.outputs_note(server)
+    assert {name: server.needs_gpu(name) for name in ("scgpt_annotate", "scgpt_compare", "scgpt_job_status")} \
+        == {"scgpt_annotate": True, "scgpt_compare": False, "scgpt_job_status": False}
+    # The UMAP comes with the annotation itself: its description says so, and it is sent whole.
+    annotate = next(tool for tool in server.tools if tool["name"] == "scgpt_annotate")
+    assert "The result names two figures: the UMAP of the predicted labels and of the per-cell confidence" \
+        in annotate["description"]
+
+
+def test_a_plan_for_the_skills_question_gets_both_outputs():
+    agenda, added = complete_standard_outputs([*_P7, "**Report** — Write the report of the annotation."],
+                                              _groups(), available=_SCGPT)
+    assert added == ["mcp_scgpt_compare"]
+    assert agenda[:2] == _P7 and agenda[-1].startswith("**Report**")
+    assert agenda[2].startswith("**Compare the labels with the query's clusters and marker genes** — Run "
+                                "`mcp_scgpt_compare` on the result of `mcp_scgpt_annotate`")
+    assert complete_standard_outputs(agenda, _groups(), available=_SCGPT) == (agenda, [])
+
+
+def test_the_planner_adds_the_comparison_to_an_scgpt_annotation():
+    events: list[dict] = []
+
+    def complete(messages):
+        if "Principal Investigator of a bioinformatics lab" in messages[0]["content"]:
+            return json.dumps({"breadth": "specific", "agenda": _P7, "later": []})
+        return "{}"
+    lab = ResearchLab(HarnessContext(decisions={"dataset_path": "/data/heca-scgpt-query.h5ad"}, tunnel_port=1,
+                                     model="m"), LabConfig(), complete_fn=complete,
+                      scientist=ResearchHarness(catalog=[_tool(n) for n in _SCGPT]))
+    kind, agenda = lab._pi_plan("Annotate the cell types of this retina query with scGPT.", events.append)
+    assert kind == "agenda" and agenda[:2] == _P7
+    assert [s.split("`")[1] for s in agenda[2:]] == ["mcp_scgpt_compare"]
+    assert {"type": "plan_standard_outputs", "added": ["mcp_scgpt_compare"]} in events

@@ -513,13 +513,32 @@ def _provenance(libs: "list[dict[str, Any]]") -> str:
 def cellranger_layout_hint(layout: "dict[str, Any] | None") -> str:
     """One planner-facing paragraph for a recognised delivery ('' when there is none): what the data
     is, which QC route that implies, and — with what :func:`profile_cellranger_libraries` read — what
-    the matrices hold and that their provenance needs no audit step."""
+    the matrices hold and that their provenance needs no audit step. A library without its BAM where
+    CellQC reads (``bam`` False; ``bam_held`` when the gateway left it on the server because the
+    request needs no reads) gets no nuclear fraction, and the paragraph says so."""
     if not layout:
         return ""
     libs = layout["libraries"]
     names = ", ".join(lib["sample"] for lib in libs[:8]) + (" …" if len(libs) > 8 else "")
-    bam = ("every library has its BAM" if layout["all_have_bam"] else
-           "no BAM" if not any(lib["bam"] for lib in libs) else "some libraries have a BAM")
+    with_bam = [lib for lib in libs if lib.get("bam")]
+    held = [lib for lib in libs if lib.get("bam_held")]
+    bam = ("every library has its BAM" if len(with_bam) == len(libs) else
+           "no BAM" if not with_bam and not held else
+           "some libraries have a BAM" if not held else
+           (f"the BAM of {_sample_list(held)} stays" if len(held) == 1 else
+            f"the BAMs of {_sample_list(held)} stay")
+           + " on the server: not copied to HPC3 for this run, because the request asks for "
+           "neither the nuclear fraction nor read-level analysis")
+    nuclear = ("and the nuclear fraction from the BAM" if len(with_bam) == len(libs) else
+               f"and the nuclear fraction from the BAM for {_sample_list(with_bam)} only"
+               if with_bam else "but NOT the nuclear fraction, which needs the BAM")
+    no_nuclear = "" if len(with_bam) == len(libs) else (
+        "NO NUCLEAR FRACTION for "
+        + _sample_list([lib for lib in libs if not lib.get("bam")])
+        + ": CellQC skips that step without the BAM, so its plot is not made. Say so in the plan "
+        "and the answer; do not plan another way to compute it"
+        + (" (the user can ask for the nuclear fraction: the BAM is then copied)" if held else "")
+        + ". ")
     folders = len(layout.get("datasets") or ())
     # Not one per species either: staging run b0176a51aa7d planned the species "in separate CellQC
     # runs", and each call replaced the previous one's checkpoint and result.
@@ -531,9 +550,15 @@ def cellranger_layout_hint(layout: "dict[str, Any] | None") -> str:
         f"INPUT is a 10x Cell Ranger delivery: {layout['n_libraries']} librar"
         f"{'y' if layout['n_libraries'] == 1 else 'ies'} ({names}){together} with raw AND filtered "
         f"matrices; {bam}. QC route: `run_cellqc` (CellQC: SoupX ambient-RNA correction from the raw matrix, "
-        "count/feature/mitochondrial filtering, doublet removal, and the nuclear fraction from the "
-        "BAM; detailed doublet diagnostics remain in the QC downloads), which also writes the normalized "
-        "checkpoint every later tool reads. Do NOT plan `run_scanpy_qc` for this input: it reads one "
+        f"count/feature/mitochondrial filtering, doublet removal, {nuclear}; detailed doublet "
+        "diagnostics remain in the QC downloads), which also writes the normalized "
+        "checkpoint every later tool reads. " + no_nuclear
+        + "Do NOT plan `run_scanpy_qc` for this input: it reads one "
         "filtered matrix only and cannot correct ambient RNA. Do NOT plan `run_doublet_detection` "
         "after `run_cellqc`: doublets are already called and removed. "
         + " ".join(layout.get("notes") or []) + " " + _provenance(libs))
+
+
+def _sample_list(libs: "list[dict[str, Any]]") -> str:
+    """Up to eight libraries' sample ids, for one sentence."""
+    return ", ".join(str(lib["sample"]) for lib in libs[:8]) + (" …" if len(libs) > 8 else "")

@@ -5395,13 +5395,17 @@ def _bindable_roots(conn: Connection) -> "tuple[Path, ...]":
 
 
 def _sync_server_path(conn: Connection, path: Path, root: Path,
-                      say: "Callable[[str], None]") -> "tuple[str, set[str]]":
+                      say: "Callable[[str], None]",
+                      include_reads: bool = False) -> "tuple[str, set[str]]":
     """Copy what an analysis needs from a bound server path to this SESSION's area on HPC3
     (``_session_mirror_base``): a temporary copy, removed when the session disconnects.
-    Returns ``(mirror path, the relative paths now there)``. SSH-bound: call via a thread."""
+    A Cell Ranger delivery's BAMs are copied only with ``include_reads`` (the request needs the
+    reads: ``server_data.wants_reads``). Returns ``(mirror path, the relative paths now there)``,
+    the BAMs an earlier run of the session copied included. SSH-bound: call via a thread."""
     from . import server_data as sd
     from ..tools.api import describe_cellranger_layout
-    found = sd.scan(path, root, _bindable_roots(conn), describe_cellranger_layout)
+    found = sd.scan(path, root, _bindable_roots(conn), describe_cellranger_layout,
+                    include_reads=include_reads)
     if found.copy_bytes > sd.max_bytes():
         raise sd.ServerPathError(
             f"{path} needs {found.copy_bytes / 1024 ** 3:.0f} GB on HPC3, over the "
@@ -5436,7 +5440,14 @@ def _sync_server_path(conn: Connection, path: Path, root: Path,
             f"in {res['seconds']:.0f} s (a temporary copy, removed when you disconnect)")
     else:
         say(f"✓ The HPC3 copy of {path.name} is up to date ({res['kept']} file(s))")
-    return remote, {rel for rel, _ in found.copy}
+    there = set(res.get("held_there") or ())
+    left = [(rel, size) for rel, size in found.held if rel not in there]
+    if left:
+        say(f"ℹ Not copied: {len(left)} read-alignment file(s) of {path.name} (BAM, "
+            f"{sum(s for _, s in left) / 1024 ** 3:.1f} GB). Only CellQC's nuclear-fraction step "
+            "reads them, and this request asks for neither the nuclear fraction nor read-level "
+            "analysis, so that step is skipped. Ask for the nuclear fraction to have them copied.")
+    return remote, {rel for rel, _ in found.copy} | there
 
 
 def _tool_read_roots(conn: Connection) -> "tuple[Path, ...]":
@@ -5545,6 +5556,7 @@ async def _admit_bound_paths(conn: Connection, bound: "list[dict]",
                              emit: "Callable[..., None]",
                              refused: "list[dict] | None" = None,
                              shared: "dict[str, dict] | None" = None,
+                             include_reads: bool = False,
                              ) -> "tuple[list[dict], dict[str, tuple[str, set[str]]]]":
     """Check every bound path before the run reads it, and copy server paths to HPC3 when needed.
 
@@ -5555,7 +5567,8 @@ async def _admit_bound_paths(conn: Connection, bound: "list[dict]",
     from the browser, and one user must not be able to point a run at another user's uploads or at
     the host's own files. Returns the admitted entries and ``{server path: (mirror on HPC3, relative
     paths copied)}``; each entry left out is added to ``refused`` as ``{"name", "reason"}``, for the
-    planner to say which dataset it could not use and why."""
+    planner to say which dataset it could not use and why. ``include_reads``: copy a Cell Ranger
+    delivery's BAMs too (``server_data.wants_reads`` of the request)."""
     from . import server_data as sd
     roots = _bindable_roots(conn)
     own_root = _kept_data_root(conn)
@@ -5584,7 +5597,7 @@ async def _admit_bound_paths(conn: Connection, bound: "list[dict]",
                     try:
                         mirrors[path] = await asyncio.to_thread(
                             _sync_server_path, conn, Path(path).resolve(),
-                            sd.root_of(path, roots), say_key)
+                            sd.root_of(path, roots), say_key, include_reads)
                     except sd.ServerPathError as exc:
                         say_key(f"⚠ Not bound: {what}: {exc}", "warning")
                         if refused is not None:
@@ -5627,7 +5640,7 @@ async def _admit_bound_paths(conn: Connection, bound: "list[dict]",
             say_key(f"📦 Your dataset: {entry['name']}" if root == own_root else f"🔗 Server data: {path}")
             try:
                 mirrors[path] = await asyncio.to_thread(
-                    _sync_server_path, conn, Path(path).resolve(), root, say_key)
+                    _sync_server_path, conn, Path(path).resolve(), root, say_key, include_reads)
             except sd.ServerPathError as exc:
                 emit("warning", "lab", f"Not bound: {exc}")
                 say_key(f"⚠ Not bound: {entry['name']}: {exc}", "warning")
@@ -5640,7 +5653,8 @@ async def _admit_bound_paths(conn: Connection, bound: "list[dict]",
 
 
 async def _restage_server_data(conn: Connection, decisions: dict[str, Any],
-                               say: "Callable[..., None]", emit: "Callable[..., None]") -> None:
+                               say: "Callable[..., None]", emit: "Callable[..., None]",
+                               include_reads: bool = False) -> "dict[str, tuple[str, set[str]]]":
     """Point a RESUMED run at this session's copies of its server-side datasets, copying them again.
 
     A run keeps the HPC3 path of each dataset it read (``hpc_primary``, ``hpc_dataset_root``, the
@@ -5649,9 +5663,10 @@ async def _restage_server_data(conn: Connection, decisions: dict[str, Any],
     when that session disconnects. The server still holds the data, so the copy is made again here
     (incremental: within the same session nothing moves) and the stored paths follow it. A dataset
     kept in the user's dataset folder on this host is copied the same way; one uploaded to HPC3
-    before uploads stayed here is not a copy and is left as stored."""
+    before uploads stayed here is not a copy and is left as stored. ``include_reads`` as for
+    :func:`_admit_bound_paths`. Returns the copies made, as :func:`_admit_bound_paths` does."""
     if not _server_data_to_hpc(conn):
-        return
+        return {}
     from . import server_data as sd
     base = _session_mirror_base(conn)
     # <shared root>/sessions/<session>/inputs: the stored path names the session that made the copy,
@@ -5677,6 +5692,7 @@ async def _restage_server_data(conn: Connection, decisions: dict[str, Any],
         if not any(tail == top or tail.startswith(top + "/") for top in tops):
             tops.append(tail)
     copied: set[str] = set()
+    made: dict[str, tuple[str, set[str]]] = {}
     for tail in tops:
         name, _, rel = tail.partition("/")
         root = by_name.get(name)
@@ -5687,13 +5703,15 @@ async def _restage_server_data(conn: Connection, decisions: dict[str, Any],
                                    "that reads the original data will not find it on HPC3.")
             continue
         try:
-            await asyncio.to_thread(_sync_server_path, conn, source.resolve(), root, say)
+            made[str(source)] = await asyncio.to_thread(
+                _sync_server_path, conn, source.resolve(), root, say, include_reads)
             copied.add(tail)
         except (sd.ServerPathError, OSError) as exc:
             emit("warning", "lab", f"Could not copy {source} to HPC3 again: {exc}")
     for holder, key, tail in stored:
         if any(tail == top or tail.startswith(top + "/") for top in copied):
             holder[key] = f"{base}/{tail}"
+    return made
 
 
 def _mirror_of(mirrors: "dict[str, tuple[str, set[str]]]", bound_path: str,
@@ -6041,6 +6059,60 @@ def _input_folders_layout(conn: Connection, folders: "list[dict]",
         parts.append((folder, layout))
     merged = merge_cellranger_layouts([(f["name"], layout) for f, layout in parts])
     return merged, [f for f, layout in parts if not layout]
+
+
+def _mark_held_reads(layout: "dict | None", folders: "list[dict]",
+                     mirrors: "dict[str, tuple[str, set[str]]]") -> bool:
+    """Say in ``layout`` which libraries' BAMs are where CellQC reads them. A folder bound from this
+    host and copied to HPC3 (``mirrors``: what :func:`_sync_server_path` left there) is described
+    from the original here, which has every BAM; a BAM the copy held back (the request needs no
+    reads, ``server_data.wants_reads``) is not there, so CellQC skips the nuclear fraction. Such a
+    library gets ``bam`` False, ``bam_held`` True and the BAM's ``bam_bytes``; one whose BAM is
+    copied gets ``bam`` back. Folders read in place are left as described. Returns whether
+    anything changed (RCHENLAB/AiScientist issue 179)."""
+    if not layout or not mirrors:
+        return False
+    from ..tools.api import CELLRANGER_BAM
+    copies = {remote.rstrip("/"): files for remote, files in mirrors.values()}
+    changed = False
+    for folder in folders:
+        files = copies.get(str(folder.get("hpc") or "").rstrip("/"))
+        local = str(folder.get("path") or "").rstrip("/")
+        if files is None or not local:
+            continue
+        for lib in layout.get("libraries") or []:
+            where = str(lib.get("dir") or "").rstrip("/")
+            if not (lib.get("bam") or lib.get("bam_held")) or not (
+                    where == local or where.startswith(local + "/")):
+                continue
+            rel = where[len(local):].strip("/")
+            bam = f"{rel}/{CELLRANGER_BAM}" if rel else CELLRANGER_BAM
+            there = bam in files and f"{bam}.bai" in files
+            if bool(lib.get("bam")) == there and bool(lib.get("bam_held")) == (not there):
+                continue
+            lib["bam"], lib["bam_held"] = there, not there
+            if there:
+                lib.pop("bam_bytes", None)
+            else:
+                try:
+                    lib["bam_bytes"] = os.path.getsize(os.path.join(where, CELLRANGER_BAM))
+                except OSError:
+                    lib.pop("bam_bytes", None)
+            changed = True
+    if changed:
+        layout["all_have_bam"] = all(lib.get("bam") for lib in layout.get("libraries") or [])
+    return changed
+
+
+def _restaged_reads(decisions: dict, made: "dict[str, tuple[str, set[str]]]", art: Path) -> None:
+    """After a saved plan's or a resumed run's data was copied again (:func:`_restage_server_data`):
+    a reply that asked for the nuclear fraction brought the BAMs in, and a new session's copy may
+    lack one an earlier session had, so the recorded delivery and its planner hint follow what is
+    there now."""
+    layout = decisions.get("cellranger_layout")
+    if isinstance(layout, dict) and _mark_held_reads(
+            layout, [f for f in decisions.get("input_folders") or [] if isinstance(f, dict)], made):
+        _record_input_layout(decisions, layout, art / "data")
 
 
 def _folder_gists(records: "list[dict]", folders: "list[dict]", layout: "dict | None") -> None:
@@ -8418,6 +8490,12 @@ def _server_path_info(conn: Connection, raw: str) -> dict:
                      "(once per session: the copy is removed when you disconnect)"
                      + (f", skipping {gb(skipped)} no tool reads" if skipped >= 1024 ** 2 else "")
                      + ".")
+        if found.held:
+            many = sum(rel.lower().endswith((".bam", ".cram")) for rel, _ in found.held) > 1
+            parts.append(f"The BAM{'s' if many else ''} ({gb(found.held_bytes)}) "
+                         f"{'are' if many else 'is'} copied only for a request that asks for the "
+                         "nuclear fraction or read-level analysis; without "
+                         f"{'them' if many else 'it'} CellQC skips the nuclear fraction.")
     info["message"] = " ".join(parts)
     return info
 
@@ -10287,17 +10365,26 @@ async def _dispatch_lab_run(conn: Connection, req: LabRequest) -> None:
     # session's model's call.
     with_context = target is not None or bool(_select_bound_datasets(req))
     curation_offered = False
-    # A question retigene-rag answers (RetiGene's gene table, what its papers alone say, their
-    # haploinsufficient genes) is planned with that server's tools, which only the analysis planner
-    # is offered: neither the literature line's passage search nor the literature server's corpus scan.
-    retigene_reason = "" if chat_literature_handoff else await asyncio.to_thread(
+    # A request for the papers' own passages, or one that names the literature server, is planned
+    # with that server's tools by its skill, read-evidence (issue 179). A question retigene-rag
+    # answers (RetiGene's gene table, what its papers alone say, their haploinsufficient genes) is
+    # planned with that server's tools. Only the analysis planner is offered either: neither the
+    # literature line's passage search nor the literature server's corpus scan.
+    evidence_reason = "" if chat_literature_handoff else await asyncio.to_thread(
+        _read_evidence_route, conn, req.question)
+    if evidence_reason:
+        from ..agents import request_router
+        chat_literature_route = request_router.Route(request_router.ANALYSIS, 1.0, evidence_reason, "rules")
+        req._route_skill = _read_evidence_skill()
+    retigene_reason = "" if (chat_literature_handoff or evidence_reason) else await asyncio.to_thread(
         _retigene_route, conn, req.question, with_context=with_context)
     if retigene_reason:
         from ..agents import request_router
         from ..agents.retigene import SKILL as RETIGENE_SKILL
         chat_literature_route = request_router.Route(request_router.ANALYSIS, 1.0, retigene_reason, "rules")
         req._route_skill = RETIGENE_SKILL
-    ask = None if retigene_reason else await asyncio.to_thread(
+    routed_reason = evidence_reason or retigene_reason
+    ask = None if routed_reason else await asyncio.to_thread(
         _corpus_curation, conn, req.question, with_context=with_context)
     if ask:
         from ..agents import request_router
@@ -10366,7 +10453,7 @@ async def _dispatch_lab_run(conn: Connection, req: LabRequest) -> None:
     if target is None:
         # A new analysis in a chat with nothing attached: when the request points at a shared
         # dataset or an upload, ask which to use before anything is planned.
-        if not retigene_reason:         # RetiGene's table and papers are the data of such a question
+        if not routed_reason:           # the papers (and RetiGene's table) are the data of such a question
             req = await _offer_unattached_data(conn, req)
         await _run_lab(conn, req)
         return
@@ -10827,6 +10914,9 @@ def _retigene_route(conn: Connection, question: str, *, with_context: bool = Fal
       and page;
     - every gene those papers report as haploinsufficient, the one property its curation's rules are
       written for, also asked with no source named (issue 20): ``submit_curation``;
+    - every gene those papers state a dominant-negative, gain- or loss-of-function mechanism for, where the
+      pinned server has the gene-mechanism table (retigene-rag 0.0.11, issue 152 item 6):
+      ``find_mechanisms``;
     - a request that names the server or one of its tools.
 
     RCHENLAB/AiScientist issue 152 (item 2, and Ziyao's test of #149): the passage questions went
@@ -10853,12 +10943,26 @@ def _retigene_route(conn: Connection, question: str, *, with_context: bool = Fal
         if ask.known == corpus_scan.HAPLOINSUFFICIENCY.id:
             return ("asks for every gene the RetiGene papers report as haploinsufficient: "
                     "retigene-rag's curation reads them all")
+        mechanism = request_router.mechanism_of(q) or request_router.mechanism_of(ask.prop)
+        if mechanism and _mechanism_table_offered():
+            return (f"asks for the genes the RetiGene papers state a {mechanism} mechanism for: "
+                    "retigene-rag's gene-mechanism table holds them")
         return ""
     if (not with_context and request_router.names_no_source(q)
             and corpus_scan.asks_for_gene_list(q, strict=True)):
         return ("asks for the haploinsufficient genes and names no source: retigene-rag's curation of "
                 "the RetiGene papers")
     return ""
+
+
+def _mechanism_table_offered() -> bool:
+    """Whether the pinned retigene-rag server has the gene-mechanism table's lookup (0.0.11 on)."""
+    from ..agents import mcp_bridge
+    try:
+        return any(s.adapter == "retigene" and any(t.get("name") == "find_mechanisms" for t in s.tools)
+                   for s in mcp_bridge.configured_servers())
+    except Exception:  # noqa: BLE001 - routing never strands the request
+        return False
 
 
 def _gene_table_lookups_offered(conn: Connection) -> bool:
@@ -10874,6 +10978,61 @@ def _gene_table_lookups_offered(conn: Connection) -> bool:
     except Exception:  # noqa: BLE001 - routing never strands the request
         return False
     return skill is not None and skill.image == server.image
+
+
+def _read_evidence_route(conn: Connection, question: str) -> str:
+    """Why this request is the read-evidence skill's (the ``literature`` MCP server's tools, planned
+    by the analysis planner), or "" when it is not. Checked before :func:`_retigene_route`:
+
+    - a request that names the literature server or one of its tools;
+    - a request for the papers' own words (passages, quotes, verbatim text) with no RetiGene named.
+
+    Never a question retigene-rag answers by name (its server or tools, RetiGene's gene table, the
+    RetiGene papers named: issues 152, 159), a list of genes (the curations of :func:`_corpus_curation`
+    and retigene-rag), or a question about the user's own data.
+
+    RCHENLAB/AiScientist issue 179: neither wording of the skill's own question reached it. "Retrieve
+    evidence about PRPF31 dosage sensitivity from our local paper corpus ... a few top passages ... a
+    complete corpus curation" named "the corpus", so it went to retigene-rag; "Search the published
+    literature ... give me the citations with the passages that say so" went to the literature line's
+    one-step PubMed answer. A general question with no request for passages ("Is there evidence that
+    ABCA4 haploinsufficiency causes disease?") stays the literature line's."""
+    from ..agents import request_router
+    q = str(question or "")
+    if not q.strip() or not _read_evidence_offered(conn):
+        return ""
+    if (request_router.names_retigene_tool(q) or request_router.asks_gene_table(q)
+            or request_router.refers_to_data(q) or corpus_scan.asks_for_gene_list(q)):
+        return ""
+    if request_router.names_literature_server(q):
+        return "names the literature server or one of its tools: the read-evidence skill plans with them"
+    if request_router.asks_for_passages(q) and not request_router.names_retigene(q):
+        return ("asks for the papers' own passages with their citations: the read-evidence skill retrieves "
+                "them with the literature server's tools")
+    return ""
+
+
+def _read_evidence_offered(conn: Connection) -> bool:
+    """Whether this session's planner is offered the literature server's tools: the server registered
+    (its skill names the pinned image) and HPC3 reached, as for retigene-rag
+    (:func:`_gene_table_lookups_offered`)."""
+    from ..agents.skills import get_skill
+    from .literature_mcp import registered_server
+    if conn.executor is None or conn.mock:
+        return False
+    try:
+        server = registered_server()
+        skill = get_skill(server.skill) if server is not None else None
+    except Exception:  # noqa: BLE001 - routing never strands the request
+        return False
+    return skill is not None and skill.image == server.image
+
+
+def _read_evidence_skill() -> str:
+    """The skill the literature server is paired with in the registry (``read-evidence-with-mcp``)."""
+    from .literature_mcp import registered_server
+    server = registered_server()
+    return str(server.skill) if server is not None else ""
 
 
 def _corpus_list_rule(text: str) -> "str | None":
@@ -16041,6 +16200,13 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         # derived dataset_result the QC/DE tools read.
         _watch_stage(run, "data")
         decisions: dict[str, Any] = dict((saved_state or {}).get("decisions") or resume_decisions or {})
+        # A Cell Ranger delivery's BAMs are copied to HPC3 only when the user's own words need the
+        # reads: the request, or a reply to its plan ("include the nuclear fraction"). Once asked,
+        # the run keeps asking (saved with its decisions): RCHENLAB/AiScientist issue 179.
+        from . import server_data as _sd
+        if _sd.wants_reads(req.question, str((saved_decision or {}).get("feedback") or "")):
+            decisions["copy_reads"] = True
+        include_reads = bool(decisions.get("copy_reads"))
         # The inputs are read as a new run reads them: a new run, or an approved plan that chose its
         # datasets in review. That plan's earlier inputs are read again with the chosen ones.
         rebinding = chosen_inputs is not None and saved_state is not None and resume is None
@@ -16146,7 +16312,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         unusable: list[dict] = []
         if fresh_inputs and bound:
             bound, server_mirrors = await _admit_bound_paths(
-                conn, bound, say_key, emit, unusable, _shared_by_path(getattr(req, "_shared_resolved", None)))
+                conn, bound, say_key, emit, unusable, _shared_by_path(getattr(req, "_shared_resolved", None)),
+                include_reads=include_reads)
             decisions["input_name"] = _display_name(bound[0]) if bound else ""
         if fresh_inputs and _AUTH_ENABLED and conn.app_user_id:
             try:
@@ -16159,13 +16326,15 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         # The primary's matrix as staged here from dfs3b, so describing its folder reads that copy.
         staged_matrices: dict[str, str] = {}
         if saved_state is not None and not fresh_inputs:
-            await _restage_server_data(conn, decisions, say_key, emit)
+            _restaged_reads(decisions, await _restage_server_data(
+                conn, decisions, say_key, emit, include_reads), art)
         elif resume is not None:
             # Resume: reuse the prior run's decisions (dataset_path / hpc_primary / datasets already
             # staged); the redone step reads its input from the preserved checkpoint, not the raw matrix.
             # A dataset bound from the server was copied by the session that first ran this: copy it
             # into this session's area again, so a step that does read the original finds it.
-            await _restage_server_data(conn, decisions, say_key, emit)
+            _restaged_reads(decisions, await _restage_server_data(
+                conn, decisions, say_key, emit, include_reads), art)
             say_key(f"↻ Resuming run {run_id} — redoing from step {resume.from_step_index + 1}, "
                     f"reusing the analysis results already computed.")
             emit("step", "lab", f"Resuming run {run_id} from step {resume.from_step_index + 1} "
@@ -16252,9 +16421,12 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             # A question the router gave to an MCP server's tools (RetiGene's gene table and papers)
             # has its data on that server: "No dataset attached — the analysis tools (QC / clustering
             # / DE / enrichment) have no data" was on every gene-table run of RCHENLAB/AiScientist
-            # issue 152, and said nothing true about any of them.
-            emit("info", "lab", "No dataset attached, and none needed: this question is answered from "
-                                "the RetiGene gene table and papers.")
+            # issue 152, and said nothing true about any of them. The papers' passages (issue 179) are
+            # the literature server's.
+            from ..agents.retigene import SKILL as RETIGENE_SKILL
+            source = ("the RetiGene gene table and papers" if getattr(req, "_route_skill", "") == RETIGENE_SKILL else
+                      "the papers, by the literature server's tools")
+            emit("info", "lab", f"No dataset attached, and none needed: this question is answered from {source}.")
         else:
             # Silent before — the user saw an empty report and couldn't tell why. Make it loud.
             emit("warning", "lab", _no_data_warning)
@@ -16297,6 +16469,7 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 decisions["input_folders"] = folders
                 layout, empty = await asyncio.to_thread(_input_folders_layout, conn, folders,
                                                         staged_matrices)
+                _mark_held_reads(layout, folders, server_mirrors)
                 layout_line = _record_input_layout(decisions, layout, art / "data")
                 if layout_line:
                     say_key(layout_line)
@@ -16684,6 +16857,66 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 print(f"[lab] plan estimate not saved: {type(exc).__name__}: {exc}")
             return estimate
 
+        # A RetiGene curation's model cost and the cap the plan approves, on the plan card before anything
+        # is spent (RCHENLAB/AiScientist#179). Its estimate is an HPC3 job: started when the first draft
+        # names the curation, waited for at most 90 s when the card is shown (later, it is added to the
+        # card when it comes back), kept for later plans with the same terms and model (curation_estimate).
+        from . import curation_estimate
+        from ..agents import retigene as _retigene
+        _curation = curation_estimate.curation_tool(scientist.catalog)
+        # The tool's own executor, not instrument_catalog's wrapper: a one-minute estimate recorded as a
+        # run of submit_curation would pull down the time the plan table estimates for real curations.
+        curation_estimator = (curation_estimate.Estimator(
+            lambda args, _run=getattr(_curation[0].executor, "__wrapped__", _curation[0].executor): _run(args, ctx),
+            curation_estimate.shared_cache(), board=curation_estimate.shared_board(),
+            scope=str(conn.app_user_id) if conn.app_user_id else f"conn-{id(conn)}")
+            if _curation is not None else None)
+
+        def curation_key(args: dict[str, Any], binding: Any) -> str:
+            return curation_estimate.cache_key(args, version=_curation[1] if _curation else "",
+                                               index=_retigene.configured_index(), model=binding.model,
+                                               rates=binding.rates)
+
+        def curation_costs(doc_yaml: str) -> "tuple[list[dict[str, Any]], str]":
+            if _curation is None:
+                return [], doc_yaml
+            wait_s = curation_estimate.wait_seconds()
+            try:
+                return curation_estimate.plan_costs(
+                    doc_yaml, tool=_curation[0].name, question=req.question,
+                    binding=lambda: _retigene_relay_binding(conn), estimator=curation_estimator,
+                    key_of=curation_key, wait_s=wait_s,
+                    should_stop=run.chat_stop.is_set, ceiling_usd=CORPUS_SCAN_MAX_COST_USD,
+                    on_wait=lambda: say_key("Estimating the RetiGene curation's model cost on HPC3 before "
+                                            f"the plan is shown (at most {round(wait_s)} s)…"))
+            except Exception as exc:  # noqa: BLE001 - never stops a plan
+                print(f"[lab] curation estimate unavailable: {type(exc).__name__}: {exc}")
+                return [], doc_yaml
+
+        def fill_late_estimate(key: str, summary: dict[str, Any]) -> None:
+            # An estimate that came back after the card was shown: into the waiting card's file, so a
+            # reload shows it, and onto the card on screen. Nothing when the card was answered meanwhile.
+            from . import saved_plans
+            try:
+                prompt = saved_plans.update_prompt(art, lambda p: curation_estimate.fill_prompt(p, key, summary))
+            except (OSError, ValueError) as exc:
+                print(f"[lab] late curation estimate not shown: {exc}")
+                return
+            if prompt is not None:
+                conn.push({"type": "plan_model_costs", "model_costs": prompt.get("model_costs") or []}, run=run)
+
+        def start_curation_estimate(agenda: list[str]) -> None:
+            if _curation is None or curation_estimator is None:
+                return
+            try:
+                if curation_estimate.start_early(agenda, tool=_curation[0].name, question=req.question,
+                                                 binding=lambda: _retigene_relay_binding(conn),
+                                                 estimator=curation_estimator, key_of=curation_key):
+                    emit("info", "lab", "RetiGene curation planned: its cost estimate runs on HPC3 while "
+                                        "the plan is reviewed.")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[lab] curation estimate not started: {type(exc).__name__}: {exc}")
+
         def on_event(ev: dict[str, Any]) -> None:
             # Stream the run into the centre chat bubble (collapsible activity + key
             # progress), in addition to the full technical feed on the right.
@@ -16717,7 +16950,9 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                     if text:
                         emit(str(payload.get("level") or "info"), "lab", text[:700])
             t = ev.get("type")
-            if t == "pi_agenda":
+            if t == "plan_drafted":
+                start_curation_estimate(list(ev.get("agenda") or []))
+            elif t == "pi_agenda":
                 plan_estimate(list(ev["agenda"]))
                 emit("step", "lab", "PI agenda: " + " | ".join(ev["agenda"]))
             elif t == "scientist_start":
@@ -16816,6 +17051,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             if not doc_yaml:
                 doc_yaml = PlanDoc(req.question, tuple(
                     PlanStep(id=f"s{i}", text=text) for i, text in enumerate(agenda, 1))).to_yaml()
+            # A curation's model cost and its cap, written into the step the plan approves.
+            model_costs, doc_yaml = curation_costs(doc_yaml) if kind == "agenda" else ([], doc_yaml)
             source = "draft"
             if saved_decision:
                 source = "edit" if saved_decision["action"] == "edit" else "reply"
@@ -16836,8 +17073,12 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                          if (held := list(getattr(lab_obj, "unavailable_steps", None) or [])) else {}),
                       **(run_flags.get("plan_answer") or {}),
                       "estimate": plan_estimate(agenda) if agenda else None,
+                      **({"model_costs": model_costs} if model_costs else {}),
                       **({"step_outputs": step_outputs} if step_outputs else {})}
             saved_plans.save(art, doc_yaml, source=source, kind=kind, payload=payload, prompt=prompt)
+            if model_costs and curation_estimator is not None:
+                # An estimate still in the HPC3 queue is added to this card when it comes back.
+                curation_estimate.follow_late(model_costs, curation_estimator, fill_late_estimate)
             if kind == "agenda":
                 from ..agents.plan_doc import PlanError, parse_plan_yaml
                 # The readable copy is a convenience: a plan it cannot render must still be saved.
@@ -18472,6 +18713,46 @@ def _default_qc_display(text: str, art: Path, result: Any = None, *, question: s
     return _insert_qc_display_notes(body, notes).strip() + "\n" + back
 
 
+def _nuclear_fraction_missing(art: "Path | None", libs: "list[dict]") -> "list[str]":
+    """Why the QC'd libraries in ``libs`` have no nuclear fraction, one sentence per reason, from
+    the run's recorded Cell Ranger delivery: its BAM stayed on the server (the request needed no
+    reads, ``server_data.wants_reads``), or the delivery has none. CellQC skips the step without a
+    word in either case, and the skill wants the nuclear fraction "labeled unavailable when no BAM
+    was supplied" (RCHENLAB/AiScientist issue 179). [] when every library has one, or the run
+    recorded no delivery."""
+    layout = _run_cellranger_layout(art)
+    recorded = {str(lib.get("sample")): lib for lib in (layout or {}).get("libraries") or []
+                if isinstance(lib, dict) and lib.get("sample")}
+    held: list[tuple[str, Any]] = []
+    absent: list[str] = []
+    for lib in libs:
+        name = str(lib.get("sample") or "")
+        rec = recorded.get(name)
+        if rec is None or isinstance(lib.get("nuclear_fraction_median"), (int, float)):
+            continue
+        if rec.get("bam_held"):
+            held.append((name, rec.get("bam_bytes")))
+        elif rec.get("bam") is False:          # a record that does not say is not "no BAM"
+            absent.append(name)
+    out: list[str] = []
+    if held:
+        size = sum(b for _, b in held if isinstance(b, (int, float)))
+        names = ", ".join(n for n, _ in held)
+        out.append(f"**Nuclear fraction not computed** for {names}: the BAM"
+                   + ("s" if len(held) > 1 else "")
+                   + (f" ({size / 1024 ** 3:.1f} GB)" if size else "")
+                   + " stayed on the server and " + ("were" if len(held) > 1 else "was")
+                   + " not copied to HPC3, because the request asked for neither the nuclear "
+                     "fraction nor read-level analysis, so CellQC skipped that step and drew no "
+                     "nuclear-fraction plot. To have it, ask for the nuclear fraction when you run "
+                     "QC on this data: the BAM is then copied for that run.")
+    if absent:
+        out.append(f"**Nuclear fraction not available** for {', '.join(absent)}: the delivery has "
+                   "no indexed BAM (`possorted_genome_bam.bam` with its `.bai`), which CellQC "
+                   "needs for it, so no nuclear-fraction plot was drawn.")
+    return out
+
+
 def _brief_qc_lines(qc: "dict[str, Any] | None", art: Path) -> "list[str]":
     """What QC did, from the tool's own return value and CellQC's metrics table: how the step ended
     and the bound libraries it left out, as the chat reply says them; per-library counts, why cells
@@ -18550,6 +18831,7 @@ def _brief_qc_lines(qc: "dict[str, Any] | None", art: Path) -> "list[str]":
                           and all(isinstance(q, (int, float)) for q in iqr) else "")
                 parts.append(f"Nuclear fraction (share of intronic reads): median {nf:.2f}{spread}.")
             lines.append(f"- **{lib.get('sample', 'library')}** — " + " ".join(parts))
+        lines += [f"- {text}" for text in _nuclear_fraction_missing(art, libs)]
         lines.append("")
     elif r.get("cells_before") is not None:
         before, after = int(r["cells_before"]), int(r.get("cells_after") or 0)
@@ -18984,6 +19266,7 @@ def _qc_chat_reply(art: Path, result: Any) -> str:
         notes.append("The libraries are from different species; each species was QC'd separately "
                      "with its own gene sets and has its own result dataset.")
     lines += [f"- {note}" for note in dict.fromkeys(notes)]
+    lines += [f"- {text}" for text in _nuclear_fraction_missing(art, libs)]
     lines += [f"- ⚠️ {w}" for w in warnings]
     for rd in _result_dataset_pointers(art):
         layer = str(rd.get("counts_layer") or "").split(":")[0].strip()

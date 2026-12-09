@@ -204,8 +204,50 @@ _NAMES_PAPERS = re.compile(
 _NAMES_RETIGENE_TOOL = re.compile(
     r"\bretigene[\s_-]+rag\b"
     r"|\b(?:submit_curation|curation_status|list_curations|search_sentences|search_passages"
-    r"|read_passage|get_evidence|get_gene|find_genes)\b",
+    r"|read_passage|get_evidence|get_gene|find_genes|find_mechanisms|get_mechanism_evidence"
+    r"|build_mechanism_table)\b",
     re.IGNORECASE)
+# RetiGene named by name. A question that names it is about the RetiGene papers or the gene table,
+# which retigene-rag answers (issue 152); "the corpus" or "our local paper corpus" alone does not.
+_NAMES_RETIGENE = re.compile(r"\bretigene\b", re.IGNORECASE)
+# The literature MCP server (the read-evidence skill's), or one of its own tools, named in the
+# request: "The literature MCP service is configured with our local paper corpus ..." (the skill's
+# own eval, RCHENLAB/AiScientist issue 179), "run deep_literature on ...". A tool name is written
+# with its underscores; "literature search" in words is the general activity, not the tool.
+_NAMES_LITERATURE_SERVER = re.compile(
+    r"\bliterature[\s_-]+(?:mcp|server|service)\b"
+    r"|\bmcp[\s_-]+literature\b"
+    r"|\b(?:literature_search|search_corpus|deep_literature|extract_haploinsufficient_genes"
+    r"|literature_job_status)\b"
+    r"|\bpaper[\s-]?qa\b",
+    re.IGNORECASE)
+# A request for the papers' own words: passages, quotes, verbatim text, excerpts ("give me the
+# citations with the passages that say so", "whether a few top passages are enough", issue 179).
+# The literature line answers from PubMed abstracts and a dozen passages it does not show; the
+# read-evidence skill's tools retrieve the passages with their citations and coverage. "Sentences"
+# are not here: the RetiGene papers' sentences are retigene-rag's ``search_sentences`` (issue 152).
+_ASKS_PASSAGES = re.compile(
+    r"\b(?:passages?|quot(?:e|es|ation|ations)|verbatim|excerpts?"
+    r"|exact\s+(?:words|wording|text))\b"
+    r"|原文|段落|引文",
+    re.IGNORECASE)
+# A cell-culture passage is not a passage of a paper: "passage 5 iPSC-RPE", "late-passage cells",
+# "passage number". Removed before the passage words are looked for.
+_CULTURE_PASSAGE = re.compile(
+    r"\b(?:low|high|early|late|later|cell|culture|serial)[\s-]+passages?\b"
+    r"|\bpassages?\s*(?:number|no\.?|#)?\s*\d+\b"
+    r"|\bpassages?\s+(?:numbers?|cells?|cultures?|lines?)\b",
+    re.IGNORECASE)
+# A disease mechanism the gene-mechanism table holds besides haploinsufficiency (retigene-rag 0.0.11,
+# RCHENLAB/AiScientist issue 152 item 6). Haploinsufficiency is left out on purpose: its gene list is the
+# curation's, graded by the curator's rules.
+_MECHANISMS = (
+    ("dominant negative", re.compile(r"dominant[\s-]*negative|antimorph|显性负", re.IGNORECASE)),
+    ("gain of function", re.compile(r"gain[\s-]+of[\s-]+(?:\w+[\s-]+)?function|\bgof\b|neomorph|hypermorph"
+                                    r"|功能获得", re.IGNORECASE)),
+    ("loss of function", re.compile(r"loss[\s-]+of[\s-]+(?:\w+[\s-]+)?function|\blof\b|hypomorph|amorphic"
+                                    r"|功能丧失|功能缺失", re.IGNORECASE)),
+)
 
 
 def asks_gene_table(text: str) -> bool:
@@ -227,6 +269,29 @@ def names_retigene_tool(text: str) -> bool:
     """Does the message name the retigene-rag server or one of its own tools? ("Use the retigene-rag
     server's submit_curation to curate ...", "search_sentences for PRPF31")"""
     return bool(_NAMES_RETIGENE_TOOL.search(text or ""))
+
+
+def names_retigene(text: str) -> bool:
+    """Does the message name RetiGene itself ("the RetiGene papers", "RetiGene's table")?"""
+    return bool(_NAMES_RETIGENE.search(text or ""))
+
+
+def names_literature_server(text: str) -> bool:
+    """Does the message name the literature MCP server or one of its own tools? ("The literature MCP
+    service is configured with our local paper corpus ...", "use deep_literature")"""
+    return bool(_NAMES_LITERATURE_SERVER.search(text or ""))
+
+
+def asks_for_passages(text: str) -> bool:
+    """Does the message ask for the papers' own words: passages, quotes, verbatim text, excerpts?
+    ("... give me the citations with the passages that say so") A cell-culture passage is not one."""
+    return bool(_ASKS_PASSAGES.search(_CULTURE_PASSAGE.sub(" ", text or "")))
+def mechanism_of(text: str) -> str:
+    """The disease mechanism other than haploinsufficiency that a message or a property names ("dominant
+    negative", "gain of function", "loss of function"), or "" for none. The first one named wins."""
+    t = text or ""
+    hits = [(m.start(), name) for name, rx in _MECHANISMS if (m := rx.search(t))]
+    return min(hits)[1] if hits else ""
 
 
 def asks_for_pubmed(text: str) -> bool:

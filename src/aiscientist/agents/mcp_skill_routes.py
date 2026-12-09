@@ -9,7 +9,10 @@ planned as model-written code, with the atlas expression tools registered and us
 
 A paired skill is a candidate when:
 
-- no preset pipeline already composes one of its server's tools (those requests have a protocol);
+- no preset pipeline already composes one of its server's tools (those requests have a protocol),
+  unless the gateway routed this request to that very skill (``routed``). Five presets name the
+  literature server's search tools, so its skill, read-evidence-with-mcp, was never a candidate,
+  and a request the gateway sent to it found no protocol to compose (RCHENLAB/AiScientist issue 179);
 - at least one of the server's tools is usable in this session;
 - the attached dataset is one the server accepts (the atlas server reads listed atlases only).
 
@@ -58,10 +61,12 @@ def skill_pipelines(
     available_tools: "frozenset[str] | None",
     tool_descriptions: Mapping[str, str],
     dataset_paths: Iterable[str] = (),
+    routed: str = "",
 ) -> tuple[PresetPipeline, ...]:
     """The paired skills to add to the router's candidates, in registry order. Empty when the
     session's tools are unknown (``available_tools`` is None): a candidate is never offered on a
-    guess that its tools can run."""
+    guess that its tools can run. ``routed``: the skill the gateway's router chose for this request
+    (``LabConfig.route_skill``), a candidate even when a preset composes its server's tools."""
     if available_tools is None:
         return ()
     from .mcp_bridge import configured_servers
@@ -78,7 +83,9 @@ def skill_pipelines(
     for server in servers:
         names = [server.planner_name(tool["name"]) for tool in server.tools]
         usable = [name for name in names if name in available_tools]
-        if not usable or covered.intersection(names) or server.skill in taken:
+        if not usable or server.skill in taken:
+            continue
+        if covered.intersection(names) and not (routed and server.skill == routed):
             continue
         skill = get_skill(server.skill)
         if skill is None or not _accepts(server, paths):

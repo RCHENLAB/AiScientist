@@ -1112,6 +1112,25 @@ def apply_ops(doc: PlanDoc, ops: "Iterable[Mapping[str, Any]]") -> PlanDoc:
 
 # --- pinning ---------------------------------------------------------------------------------------
 
+def with_settings(text: str, settings: "Mapping[str, Mapping[str, Any]]") -> str:
+    """The plan document ``text`` with ``{step id: {setting: value}}`` set on those steps, as a setting the
+    researcher approves with the plan and sees on its card (a curation's cost cap, issue 179). The fields
+    AiScientist fills in (``request``, ``runs_on``) are kept; a step id the plan does not hold changes
+    nothing. Raises :class:`PlanError` for a document that does not parse."""
+    if not settings:
+        return text
+    doc = parse_plan_yaml(text)
+    data = _load(text)
+    raw = [s if isinstance(s, Mapping) else {} for s in data.get("steps") or []]
+    steps = []
+    for i, step in enumerate(doc.steps):
+        runs_on = str(raw[i].get("runs_on") or "") if i < len(raw) else ""
+        extra = settings.get(step.id)
+        steps.append(replace(step, runs_on=runs_on or step.runs_on,
+                             settings={**step.settings, **dict(extra)} if extra else step.settings))
+    return dump_plan_yaml(PlanDoc(request=_flat(str(data.get("request") or "")), steps=tuple(steps)))
+
+
 def pin_args(args: "Mapping[str, Any]", pinned: "Mapping[str, Any]") -> "tuple[dict[str, Any], list[dict[str, Any]]]":
     """``(args with the approved settings applied, what that overrode)``.
 

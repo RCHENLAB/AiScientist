@@ -196,7 +196,8 @@ UCI 之外的模型时，AiScientist 会列出哪些内容会发出、哪些留�
 
    <img src="images/folder-chip.webp" width="538" alt="已附到对话的文件夹">
 
-> **单细胞数据：** 上传 Cell Ranger 输出文件夹，不要带 BAM 文件。请包含矩阵文件夹（`filtered_feature_bc_matrix`、
+> **单细胞数据：** 上传 Cell Ranger 输出文件夹，不要带 BAM 文件，除非需要 nuclear fraction（细胞核比例）：只有 CellQC
+> 的这张图读取 BAM，而且只有在请求里明确要 nuclear fraction 时，运行才会用到它。请包含矩阵文件夹（`filtered_feature_bc_matrix`、
 > `raw_feature_bc_matrix` 或它们的 `.tar.gz`），不要只有 `.h5` 文件：去除环境 RNA 这一步读取的是这些文件夹。
 
 ### 使用已有的数据集

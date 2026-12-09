@@ -99,6 +99,27 @@ def project_result(server: str, result: dict, limit: int = 5500) -> dict:
                 "removed_by_mito_total", "doublets_removed", "doublet_kappa",
                 "ambient_soupx_contamination_mean", "ambient_decontx_contamination_mean"),
                 8, 160, "libraries"))
+    elif server == "scgpt-annotation":
+        # The labels' counts, figures and agreement with the query's own groups; per-group rows,
+        # the marker genes and the per-label shares stay in the tables the result names.
+        for key in ("n_cells", "n_cell_types", "cells_without_prediction", "predictions_not_in_query",
+                    "cells_compared", "confidence", "embedding", "figures", "figures_error", "tables"):
+            if key in result:
+                add(key, text(result[key], 500, key) if key == "figures_error" else result[key])
+        if isinstance(result.get("label_counts"), dict):
+            counts = sorted(result["label_counts"].items(), key=lambda item: -item[1]
+                            if isinstance(item[1], (int, float)) else 0)
+            if len(counts) > 15:
+                shortened.append("label_counts")
+            add("label_counts", dict(counts[:15]))
+        if "references" in result:
+            add("references", rows(result["references"], (
+                "column", "computed", "cells", "groups", "labels", "majority_agreement",
+                "adjusted_rand_index", "normalized_mutual_information", "exact_name_agreement",
+                "low_agreement_groups"), 4, 300, "references"))
+        if isinstance(result.get("markers"), dict):
+            add("markers", fields(result["markers"], ("source", "genes", "missing_genes", "expression", "note"),
+                                  300, "markers"))
     elif server == "phenotype-diagnosis":
         for key in ("hpo_terms", "excluded_hpo", "observed", "excluded", "unmapped", "assembly",
                     "phenotype_notes", "notes", "warnings"):

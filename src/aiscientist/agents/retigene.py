@@ -1,15 +1,19 @@
 """Planner bridge to the pinned retigene-rag MCP image, through run_in_environment.
 
 The server looks genes up in the RetiGene gene table (RCHENLAB/AiScientist issue 124), searches the
-RetiGene papers and runs a corpus-wide gene curation (issue 95). Its index is read in place: the deployment names its HPC3 copy (``AISCIENTIST_RETIGENE_INDEX``), which
+RetiGene papers, runs a corpus-wide gene curation (issue 95) and reads a gene-mechanism table built from the
+papers (issue 152, item 6). Its index is read in place: the deployment names its HPC3 copy (``AISCIENTIST_RETIGENE_INDEX``), which
 the job binds read-only. The curation reads with the model of the user's session: the job sends each
 prompt back to the gateway (``RETIGENE_PROVIDER=relay``), which answers it with that session's model and
-records it against the user's usage (``gateway/mcp_model_relay``). No key and no model address enters
-the job. The model's replies are kept in the user's tool cache, so a question asked again reads nothing
-twice; the curation's tables and report are copied into the run's results under ``retigene/``.
+records it against the user's usage (``gateway/mcp_model_relay``); so does a build of the gene-mechanism
+table. No key and no model address enters the job. The model's replies are kept in the user's tool cache,
+so a question asked again reads nothing twice; the curation's tables and report, and a built table, are
+copied into the run's results under ``retigene/``.
 """
 from __future__ import annotations
 
+import dataclasses
+import math
 import os
 import posixpath
 import shlex
@@ -19,6 +23,17 @@ from .mcp_bridge import READ_RESULT, PreparedCall
 
 SKILL = "query-retigene-papers-with-aiscientist-mcp"
 SERVER = "retigene-rag"
+#: The server's tool (wire name) that runs the curation, the one call that spends money on a priced key.
+CURATION = "submit_curation"
+# The cap a plan's curation is approved with on a priced key (RCHENLAB/AiScientist issue 179): the upper
+# end of the server's own estimate with this headroom, rounded up to CAP_STEP_USD, never below MIN_CAP_USD
+# and never past what is left of the user's budget.
+CAP_HEADROOM = 1.5
+CAP_STEP_USD = 0.05
+MIN_CAP_USD = 0.50
+# The tools whose model calls the gateway answers through the session's relay.
+RELAYED = frozenset({"submit_curation", "build_mechanism_table"})
+BUILD_CAP_USD = 3.0  # build_mechanism_table's own default max_cost_usd (retigene-rag 0.0.11)
 
 # The collector's transport bound (the bridge's 14,000 characters) and the search pages that fit in it.
 MAX_SENTENCE_LINES = 40
@@ -58,6 +73,16 @@ if isinstance(cid, str) and cid and "/" not in cid and cid not in (".", ".."):
             target = dest / cid / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
+bid = result.get("build_id")
+if isinstance(bid, str) and bid.startswith("mech-") and "/" not in bid and result.get("state") == "COMPLETED":
+    folder = root / "relations" / bid
+    for name in ("gene_mechanism.tsv", "gene_mechanism_evidence.tsv", "gene_mechanism.json"):
+        source = folder / name
+        if source.is_file() and not source.is_symlink():
+            target = dest / "relations" / bid / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+    result["files"] = "retigene/relations/" + bid + "/"
 dest.mkdir(parents=True, exist_ok=True)
 # One file per call (AISCI_MCP_CALL names its arguments): a later call of the same tool, by the plan
 # or by a meeting's expert, keeps its own result beside this one instead of replacing it.
@@ -93,7 +118,8 @@ if isinstance(lines, str) and size() > 12000:
 if isinstance(result.get("markdown"), str) and size() > 14000:
     result["markdown"] = result["markdown"][:8000] + "\\n... (the whole report is in retigene/" + str(cid) + "/report.md)"
 if size() > 14000:
-    result = {k: result[k] for k in ("curation_id", "state", "error") if k in result and len(json.dumps(result[k])) < 1000}
+    result = {k: result[k] for k in ("curation_id", "build_id", "state", "error", "files")
+              if k in result and len(json.dumps(result[k])) < 1000}
     result.update(response_omitted=True, full_result="retigene/" + full.name)
 print(json.dumps({"result": result}, separators=(",", ":")))
 '''
@@ -118,6 +144,68 @@ def _server_result(call: dict) -> dict:
     if isinstance(out, dict) and isinstance(out.get("result"), dict):
         out = out["result"]
     return out if isinstance(out, dict) else {}
+
+
+def estimate_arguments(settings: "dict | None", question: str) -> dict:
+    """The arguments of the server's own estimate (``estimate_only=true``) for a planned curation: the plan
+    step's question and terms, else the run's question and the server's own floor terms. The estimate
+    depends on the terms, the models and the corpus, not on the question's wording."""
+    s = settings if isinstance(settings, dict) else {}
+    q = " ".join(str(s.get("question") or question or "").split())[:2000]
+    args: dict[str, Any] = {"question": q or "Which genes do the papers report as haploinsufficient?",
+                            "estimate_only": True}
+    terms = s.get("terms")
+    if isinstance(terms, list):
+        kept = [" ".join(str(t).split()) for t in terms if isinstance(t, (str, int, float))]
+        if any(kept):
+            args["terms"] = [t for t in kept if t]
+    return args
+
+
+def _pair(value: Any) -> "list[float] | None":
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = [value, value]
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)):
+        return [float(value[0]), float(value[1])]
+    return None
+
+
+def estimate_summary(output: Any) -> dict:
+    """What the plan card says about a curation, from the result of ``submit_curation(estimate_only=true)``
+    as the bridge returns it: ``state`` "ESTIMATE" with the genes, model calls, tokens, USD and minutes as
+    low-high pairs; "REUSED" when the user's identical curation exists already (no model call); "ERROR"
+    with ``error`` when there is no estimate. Pure."""
+    out = output if isinstance(output, dict) else {}
+    result = out.get("result") if isinstance(out.get("result"), dict) else {}
+    failed = str(out.get("status", "ok")).lower() != "ok" or result.get("error") or out.get("error")
+    if failed:
+        why = str(result.get("error") or out.get("error") or "the estimate failed")
+        return {"state": "ERROR", "error": " ".join(why.split())[:400]}
+    est = result.get("estimate") if isinstance(result.get("estimate"), dict) else {}
+    summary: dict[str, Any] = {"state": "REUSED" if result.get("reused") else "ESTIMATE"}
+    if isinstance(result.get("curation_id"), str):
+        summary["curation_id"] = result["curation_id"]
+    for key in ("genes", "sentences"):
+        if isinstance(est.get(key), int):
+            summary[key] = est[key]
+    for key in ("calls", "input_tokens", "output_tokens", "cost_usd", "minutes"):
+        pair = _pair(est.get(key))
+        if pair is not None:
+            summary[key] = pair
+    if summary["state"] == "ESTIMATE" and "cost_usd" not in summary:
+        return {"state": "ERROR", "error": "the server returned no cost estimate"}
+    return summary
+
+
+def approved_cap(high: float, budget: "float | None") -> float:
+    """USD a curation whose estimate ends at ``high`` is approved to spend: ``high`` with CAP_HEADROOM,
+    rounded up to CAP_STEP_USD, at least MIN_CAP_USD, at most ``budget`` (what is left of the user's)."""
+    steps = math.ceil(max(0.0, float(high)) * CAP_HEADROOM / CAP_STEP_USD - 1e-9)
+    cap = max(steps * CAP_STEP_USD, MIN_CAP_USD)
+    if budget is not None:
+        cap = min(cap, max(0.0, float(budget)))
+    return round(cap, 2)
 
 
 def _listed(genes: "list[str]", limit: int = 20) -> str:
@@ -217,13 +305,20 @@ class RetigeneAdapter:
                   "(read each A gene's claim in its paper yourself) -> "
                   if {"verify_genes", "record_verdicts"} <= set(tools) else "")
         answer = ", answer by final_grade" if verify else ""
+        # The gene-mechanism table (retigene-rag 0.0.11 on), named only where the pinned server has it.
+        mechanisms = (f"Which genes the papers state HI, dominant-negative, gain- or loss-of-function for: "
+                      f"{planner_name('find_mechanisms')} (takes RetiGene's filters) / "
+                      f"{planner_name('get_mechanism_evidence')}, a table built once, no model call; "
+                      f"{planner_name('build_mechanism_table')} only when the user asks to build it. "
+                      if {"find_mechanisms", "build_mechanism_table"} <= set(tools) else "")
         self.description = (
             f" RetiGene's own record of a gene (status, inheritance, phenotypes, diseases, key papers): "
             f"{lookups}, exact, no model call. What the papers say: {search} -> "
             f"{planner_name('read_passage')}; quote each claim's sentence verbatim with PMID and page. "
-            f"Every gene the papers report as haploinsufficient: one {planner_name('submit_curation')} "
-            "step, estimate_only false unless the user asks for an estimate alone (it caps the cost and "
-            f"returns when the curation ends) -> {verify}{tables}{answer} -> {planner_name('write_report')} "
+            f"{mechanisms}Every gene the papers report as haploinsufficient: one {planner_name('submit_curation')} "
+            "step, estimate_only false unless the user asks for an estimate alone (the plan shows its "
+            "estimate and cap for approval; it returns when the curation ends) -> "
+            f"{verify}{tables}{answer} -> {planner_name('write_report')} "
             "if asked. "
             "The curation reads with this session's own model, on the user's own key or cluster model, "
             "in their usage; tables and report in retigene/<curation_id>/.")
@@ -237,8 +332,10 @@ class RetigeneAdapter:
             args["limit"] = max(1, min(int(args.get("limit") or MAX_SENTENCE_LINES), MAX_SENTENCE_LINES))
         elif tool == "get_evidence":
             args["limit"] = max(1, min(int(args.get("limit") or MAX_EVIDENCE_ROWS), MAX_EVIDENCE_ROWS))
-        elif tool == "find_genes":
+        elif tool in ("find_genes", "find_mechanisms"):
             args["limit"] = max(1, min(int(args.get("limit") or MAX_TABLE_ROWS), MAX_TABLE_ROWS))
+        elif tool == "get_mechanism_evidence":
+            args["limit"] = max(1, min(int(args.get("limit") or MAX_EVIDENCE_ROWS), MAX_EVIDENCE_ROWS))
         elif tool == "get_genes":
             args["top"] = max(1, min(int(args.get("top") or MAX_GENE_ROWS), MAX_GENE_ROWS))
         elif tool == "evaluate" and str(args.get("reference") or "").strip():
@@ -252,16 +349,22 @@ class RetigeneAdapter:
                  'fi\n')
         around = None
         context: dict[str, Any] = {}
-        if tool == "submit_curation":
+        if tool in RELAYED:
             relay = getattr(executor, "model_relay", None)
             if relay is None:
-                raise ValueError("This session cannot answer the curation's model calls (no HPC3 session or "
-                                 "no model): the curation was not started")
+                what = "curation" if tool == "submit_curation" else "table build"
+                raise ValueError(f"This session cannot answer the {what}'s model calls (no HPC3 session or "
+                                 f"no model): the {what} was not started")
             call = relay.open("retigene")
             b = call.binding
             setup += (f"export RETIGENE_PROVIDER=relay RETIGENE_RELAY_DIR={shlex.quote(call.folder)}\n"
                       f"export RETIGENE_CHECK_MODEL={shlex.quote(b.model)} RETIGENE_REVIEW_MODEL={shlex.quote(b.model)}\n"
                       f"export RETIGENE_PRICE_IN={b.rates[0]!r} RETIGENE_PRICE_OUT={b.rates[1]!r}\n")
+            if tool == "build_mechanism_table":
+                # The server's own defaults when the call names none: an estimate, and its default cap (a
+                # curation's absent cap is the budget's, below).
+                args.setdefault("estimate_only", True)
+                args.setdefault("max_cost_usd", BUILD_CAP_USD)
             if b.cap is not None:
                 # Never past what is left of the user's budget. 0 is the server's "no limit": a plan that
                 # carried it (or nothing a number can be read from) gets the budget's cap instead, so the
@@ -271,6 +374,9 @@ class RetigeneAdapter:
                 except (TypeError, ValueError):
                     asked = 0.0
                 args["max_cost_usd"] = round(min(asked, b.cap) if asked > 0 else b.cap, 4)
+                # The platform stops answering the job's prompts at the same figure: a curation approved
+                # with the plan up to a cap never spends past it (issue 179), whatever its estimate said.
+                call.binding = b = dataclasses.replace(b, cap=args["max_cost_usd"])
             if not args.get("estimate_only"):
                 around = call.serving
             context = {"model": b.model, "metered": b.metered, "relay": call}

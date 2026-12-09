@@ -2,13 +2,17 @@
 
 The lab's RetiGene resources reach the agent through one MCP server, `retigene-rag` (lijinbio/aiscientist-mcp),
 pinned in `src/aiscientist/agents/mcp_catalog/mcp_servers.json` and run by `agents/retigene.py` in its image on
-HPC3, with the RetiGene index bound read-only (`AISCIENTIST_RETIGENE_INDEX`). It holds two sources:
+HPC3, with the RetiGene index bound read-only (`AISCIENTIST_RETIGENE_INDEX`). It holds two sources, and a
+relation table built from the second:
 
 - **The knowledge graph (KG): RetiGene's gene table.** One curated record per gene: status, inheritance per
   phenotype, diseases, key papers. Read by `get_gene` and `find_genes`, exact, with no model call.
 - **The corpus (RAG): the RetiGene papers.** Every sentence and every passage of the papers, with PMID and page.
-  Read by `search_sentences` (keywords), `search_passages` (meaning), `read_passage` (the passage around a
-  sentence) and the curation (`submit_curation`).
+  Read by `search_sentences` (keywords), `search_passages` (meaning and words, at most 3 passages from one
+  paper), `read_passage` (the passage around a sentence) and the curation (`submit_curation`).
+- **The gene-mechanism table: relations read from the papers.** One row per gene and mechanism (HI
+  haploinsufficiency, DN dominant negative, GOF gain of function, LOF loss of function) with its support, and the
+  sentences behind it. Read by `find_mechanisms` and `get_mechanism_evidence`, with no model call.
 
 ## Which tools a question gets
 
@@ -20,6 +24,7 @@ offered its tools, and the planner plans the steps:
 | What the gene table holds ("Which genes cause LCA?") | `get_gene` / `find_genes` |
 | What the papers say about a gene or a disease | `search_sentences` / `search_passages`, then `read_passage`; each claim quoted with PMID and page |
 | Every gene the papers report as haploinsufficient | `submit_curation`, then `verify_genes` and `record_verdicts`, then `get_genes` (`get_evidence`, `evaluate` and `write_report` when asked) |
+| The genes the papers state a dominant-negative, gain- or loss-of-function mechanism for | `find_mechanisms` (with RetiGene's filters: "the AD RP genes with a DN statement" is one call), then `get_mechanism_evidence` |
 
 ## A gene-list question: a fixed pipeline, then the agent's own reading
 
@@ -58,6 +63,19 @@ Then the agent reads each gene the pipeline graded A in its paper and records a 
 `get_genes` returns the table with the grade after the agent's reading (`final_grade`); an A gene the agent did
 not read is marked `unverified`. A curation with the same terms, rules, models, index and gene table is kept
 and reused; the verdicts are kept beside it (`verdicts.json`).
+
+## The gene-mechanism table
+
+A relation table, not a graph store, kept in the index folder's `relations/` (`gene_mechanism.tsv`,
+`gene_mechanism_evidence.tsv` and the build record `gene_mechanism.json`). It is built once, with
+`build_mechanism_table`, from every corpus sentence that states one of the four mechanisms in words, grouped by
+gene as the curation groups them. The check model reads each gene's sentences twice and lists, per sentence, every
+mechanism it states for that gene: stance, scope (the gene or one variant), evidence type, phenotype and whether it
+is an eye disease, organism. Code merges the two readings and sets the support: an edge is `stated` when a sentence
+that names the gene asserts it as the paper's finding in both readings, `hedged` when it is only proposed or read
+once, `contested` with sentences for and against, `ruled_out` with sentences against alone. The build reads
+through the session's relay, an estimate unless the call says otherwise and capped. Its HI edges cover any disease
+and any stance; the graded list of haploinsufficient eye-disease genes stays the curation's.
 
 ## What it does not do
 

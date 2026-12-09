@@ -1209,6 +1209,10 @@ class ResearchLab:
             if kind == "failed":
                 emit({"type": "plan_failed", "reason": payload})
                 return LabResult(question, [], [], False, 0, str(payload))
+            if kind == "agenda" and plan_review is not None:
+                # The first draft, before the Critic reads it: what the plan card will need can be
+                # fetched while the plan is reviewed (a RetiGene curation's cost estimate, an HPC3 job).
+                emit({"type": "plan_drafted", "agenda": list(payload)})
             if kind == "agenda":
                 payload = code_gate.hold_code_steps(self, payload, emit, source="draft", redrafted=True)
                 if code_gate.nothing_runs(self, payload):
@@ -3101,7 +3105,9 @@ class ResearchLab:
         """The candidate the gateway's router already chose (``LabConfig.route_skill``), or None to
         leave the choice to ``select_pipeline``. The gateway sends a question to retigene-rag's tools
         on its own reading (RCHENLAB/AiScientist issue 152); asking the model to pick a protocol again
-        could hand "What are haploinsufficient genes?" to the literature server's skill instead."""
+        could hand "What are haploinsufficient genes?" to the literature server's skill instead. A
+        request for the papers' passages goes to that skill, read-evidence (issue 179), which
+        ``_router_library`` offers only when it is the routed one."""
         key = str(getattr(self.config, "route_skill", "") or "")
         if not key:
             return None
@@ -3127,7 +3133,8 @@ class ResearchLab:
             extra = skill_pipelines(
                 library, self._usable_tool_names(),
                 {t.name: getattr(t, "description", "") or "" for t in catalog},
-                [dec.get(k) for k in ("hpc_primary", "dataset_path", "server_primary") if dec.get(k)])
+                [dec.get(k) for k in ("hpc_primary", "dataset_path", "server_primary") if dec.get(k)],
+                routed=str(getattr(self.config, "route_skill", "") or ""))
         except Exception:  # noqa: BLE001 - routing aids never cost the run
             extra = ()
         return (*library, *extra)

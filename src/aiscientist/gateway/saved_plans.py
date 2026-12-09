@@ -9,7 +9,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from aiscientist.agents.plan_doc import _load, parse_plan_yaml
 
@@ -138,6 +138,27 @@ def save(art: Path, plan_yaml: str, *, source: str, state: str = "shown",
         _write(folder / "current.json", json.dumps({"version": version, "filename": filename,
                                                     "state": state}))
         return {**metadata, "yaml": document, "filename": filename}
+
+
+def update_prompt(art: Path, change: Callable[[dict[str, Any]], "dict[str, Any] | None"]) -> dict[str, Any] | None:
+    """Change the card of the version still waiting for review, in its own file: ``change(prompt)`` returns
+    the new card or None to leave it. The plan document and the version stay as they are (a late cost
+    estimate is added to the card the user is reading, not to a new version). Returns the new card, or None
+    when nothing waits or nothing changed."""
+    import yaml
+
+    with lock(art):
+        current = load(art)
+        if current is None or current.get("state") != "shown":
+            return None
+        prompt = change(dict(current.get("prompt") or {}))
+        if prompt is None:
+            return None
+        review = {k: v for k, v in current.items() if k not in ("yaml", "filename")}
+        review["prompt"] = prompt
+        record = yaml.safe_dump({"_review": review}, allow_unicode=True, sort_keys=False)
+        _write(Path(art) / "plan" / current["filename"], current["yaml"] + _RECORD_MARK + record)
+        return prompt
 
 
 def build_prompt(art: Path) -> dict[str, Any] | None:

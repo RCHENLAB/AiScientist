@@ -3751,7 +3751,7 @@ const STREAM_TYPES = new Set([
 // window's run never streams into, cancels, or shows a plan card in this one.
 const RUN_SCOPED = new Set([...STREAM_TYPES,
   "chat_start", "plan_prompt", "plan_clarify", "decision_prompt", "plan_done",
-  "plan_status", "run_usage", "step_provenance", "confirm_request", "confirm_done",
+  "plan_status", "plan_model_costs", "run_usage", "step_provenance", "confirm_request", "confirm_done",
   // Context occupancy belongs to the conversation that asked, so another chat's turn never
   // rewrites this one's meter. Deliberately NOT in STREAM_TYPES: it is a standing status, not
   // part of the assistant bubble being replayed.
@@ -3889,13 +3889,15 @@ function handleRunEvent(c, msg) {
     case "plan_prompt":
       if (msg.saved) setChatRunning(c, false);
       holdPlanPrompt(c, "plan", { agenda: msg.agenda || [], doc: msg.plan || null, problems: msg.problems || [],
-                                    estimate: msg.estimate || null, notAvailable: msg.not_available || [] }, msg);
+                                    estimate: msg.estimate || null, notAvailable: msg.not_available || [],
+                                    modelCosts: msg.model_costs || [] }, msg);
       break;
     case "plan_clarify":
       if (msg.saved) setChatRunning(c, false);
       holdPlanPrompt(c, "clarify", { questions: msg.questions || [] }, msg); break;
     case "decision_prompt": holdPlanPrompt(c, "decision", { goal: msg.goal || "", options: msg.options || [] }, msg); break;
     case "plan_done": hidePlanPanel(c); break;
+    case "plan_model_costs": updatePlanModelCosts(c, msg); break;
     case "plan_status": if (chatVisible(c)) setPlanStatus(msg.text); break;
     case "confirm_request": holdConfirm(c, msg); break;
     case "confirm_done": releaseConfirm(c, msg); break;
@@ -5465,6 +5467,113 @@ function planEstimateHtml(estimate) {
   return md ? `<div class="plan-estimate">${renderMarkdown(md)}</div>` : "";
 }
 
+// A RetiGene curation's model cost (RCHENLAB/AiScientist#179): what the server estimates it costs on
+// the user's own API key and the cap the plan is approved with, before anything is spent. On the
+// shared model or the session's GPU it costs nothing on the API account. One entry per curation step.
+function modelCostUsd(v) {
+  return Number.isFinite(v) ? `$${v.toFixed(2)}` : "—";
+}
+
+function modelCostRange(pair, unit = "") {
+  if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(Number.isFinite)) return "";
+  const [lo, hi] = pair.map((v) => unit === "$" ? modelCostUsd(v) : Math.round(v).toLocaleString());
+  return lo === hi ? lo : `${lo}–${hi}`;
+}
+
+// The short form, on the chat's plan entry (its "Run this plan" approves the same cap).
+function modelCostShort(e) {
+  const step = `Step ${estimateCell(e.step)}`;
+  if (e.state === "FREE") return `${step} (RetiGene curation) reads with ${estimateCell(e.model)}: no cost on your API account.`;
+  if (e.state === "UNAVAILABLE") return `${step} (RetiGene curation) cannot run in this session: ${estimateCell(e.error)}`;
+  if (e.state === "REUSED") return `${step} reuses your earlier RetiGene curation: no model calls, no cost.`;
+  const cap = Number.isFinite(e.cap_usd) ? `; running this plan approves up to **${modelCostUsd(e.cap_usd)}**` : "";
+  if (e.state === "ESTIMATE") {
+    return `${step} (RetiGene curation, your API key): about ${modelCostRange(e.cost_usd, "$")}${cap}.`
+      + (e.starts === false ? " It would not start: its estimate is above the cap." : "");
+  }
+  if (e.state === "PENDING") return `${step} (RetiGene curation, your API key): estimate not finished${cap}.`;
+  return `${step} (RetiGene curation, your API key): no estimate before approval${cap}.`;
+}
+
+function modelCostLine(e) {
+  const step = `Step ${estimateCell(e.step)}`;
+  const model = estimateCell(e.model || "");
+  if (e.state === "FREE") {
+    return `${step} reads with ${model}, not with your API key: the curation costs nothing on your API account.`;
+  }
+  if (e.state === "UNAVAILABLE") return `${step} cannot run in this session: ${estimateCell(e.error)}`;
+  if (e.state === "REUSED") {
+    return `${step} reuses your earlier curation \`${estimateCell(e.curation_id || "")}\` (same terms, model and `
+      + "corpus): no model calls, no cost.";
+  }
+  // Only a cap the plan states or the estimate set is a setting of the step; the budget's is not.
+  const where = e.cap_source === "plan" || e.cap_source === "estimate"
+    ? `\`max_cost_usd\` of step ${estimateCell(e.step)}, which you can change; ` : "";
+  const capWhy = e.cap_source === "plan" ? "the plan's own"
+    : e.cap_source === "estimate" ? "the estimate's upper end with half again as headroom, never past what is left of your budget"
+    : "what is left of your budget" + (Number.isFinite(e.ceiling_usd) ? `, at most ${modelCostUsd(e.ceiling_usd)} a curation` : "");
+  const cap = Number.isFinite(e.cap_usd) ? modelCostUsd(e.cap_usd) : "";
+  if (e.state === "ESTIMATE") {
+    const facts = [Number.isFinite(e.genes) ? `${e.genes.toLocaleString()} genes` : "",
+                   e.calls ? `${modelCostRange(e.calls)} model calls` : "",
+                   e.minutes ? `~${modelCostRange(e.minutes)} min` : ""].filter(Boolean).join(", ");
+    return `${step} runs the RetiGene curation on your API key (${model}): about **${modelCostRange(e.cost_usd, "$")}**`
+      + (facts ? ` (${facts})` : "") + "."
+      + (e.late ? " The estimate came back after the plan was shown, so the cap is the one the plan was shown with." : "")
+      + (cap ? ` Running this plan approves up to **${cap}** (${where}${capWhy}): the curation does not start if `
+        + "its estimate is above it, and stops when its spending reaches it." : "")
+      + (e.starts === false ? ` ⚠️ Its estimate, up to ${modelCostUsd((e.cost_usd || [])[1])}, is above that cap, so it `
+        + "would not start: raise the cap or your budget (Account › API usage), or narrow the terms." : "")
+      + (e.cached ? " Estimated by the server earlier for the same terms, model and corpus." : "");
+  }
+  if (e.state === "PENDING") {
+    return `${step} runs the RetiGene curation on your API key (${model}). **Estimate not finished:** `
+      + `${estimateCell(e.error || "it is still in the HPC3 queue")}. It is added here when it comes back; running the `
+      + "plan does not wait for it."
+      + (cap ? ` Running this plan approves up to **${cap}** (${capWhy}): the curation does not start if its own `
+        + "estimate is above it, and stops when its spending reaches it." : "");
+  }
+  return `${step} runs the RetiGene curation on your API key (${model}). No estimate before approval: `
+    + `${estimateCell(e.error || "the estimate failed")}.` + (cap ? ` It stops when its spending reaches **${cap}** (${capWhy}).` : "");
+}
+
+function planModelCostMarkdown(costs) {
+  if (!Array.isArray(costs) || !costs.length) return "";
+  return "\n\n**Model cost**\n\n" + costs.map((e) => "- " + modelCostLine(e || {})).join("\n") + "\n";
+}
+
+function planModelCostHtml(costs) {
+  const md = planModelCostMarkdown(costs);
+  return md ? `<div class="plan-estimate plan-model-cost">${renderMarkdown(md)}</div>` : "";
+}
+
+// The chat entry's short lines (its "Run this plan" approves the same caps).
+function planModelCostNotesHtml(costs) {
+  return (costs || []).map((e) =>
+    `<div class="plan-note model-cost${e && (e.starts === false || e.state === "UNAVAILABLE") ? " bad" : ""}">`
+    + `${planIcon("payments")}<span>${planNoteMd(modelCostShort(e || {}))}</span></div>`).join("");
+}
+
+// A curation's estimate that came back after its plan was shown (#179). Its lines are replaced where
+// they are, on the chat's entry and in the side panel, so a setting being edited on the card is kept.
+function updatePlanModelCosts(c, msg) {
+  if (!c || !c.plan || c.plan.kind !== "plan" || !c.planPending) return;
+  if (msg.run_id && c.plan.run && String(msg.run_id) !== String(c.plan.run)) return;
+  const costs = msg.model_costs || [];
+  c.plan = { ...c.plan, modelCosts: costs };
+  saveRunOwners();
+  if (!chatVisible(c)) return;
+  const entry = state.planCardEl && state.planCardEl.isConnected ? state.planCardEl : null;
+  const notes = entry ? [...entry.querySelectorAll(".plan-note.model-cost")] : [];
+  if (notes.length) {
+    notes[0].insertAdjacentHTML("beforebegin", planModelCostNotesHtml(costs));
+    notes.forEach((n) => n.remove());
+  }
+  const panel = $("planPanel");
+  const block = panel && panel.querySelector(".plan-model-cost");
+  if (block) block.outerHTML = planModelCostHtml(costs);
+}
+
 // The line under a plan's title: how many steps, how many settings the plan fixes, and where the
 // steps run when that is the same for all of them (a step only carries its own line when the plan
 // mixes places).
@@ -5515,12 +5624,13 @@ function planCardHtml(agenda, doc, revisedSteps, opts) {
     + marks.extra.map((r) => planAddedStepHtml(r)).join("")
     + `</ol>`;
   if (mode !== "review") {
-    return head + steps + planEstimateHtml(o.estimate)
+    return head + steps + planModelCostHtml(o.modelCosts) + planEstimateHtml(o.estimate)
       + `<div class="plan-actions-row"><span class="plan-actions-status">${escapeHtml(o.status || "")}</span></div>`;
   }
   const tip = edit ? `<div class="plan-edit-tip">${planIcon("edit")}<span>Click a title or a value to change it, `
     + `or remove a step. Applied as written, without the model; the other steps stay as they are.</span></div>` : "";
   return head + planRevisedNote(revised) + tip + steps
+    + planModelCostHtml(o.modelCosts)
     + planEstimateHtml(o.estimate)
     + planReviseHtml()
     + planEditorHtml(doc)
@@ -5597,6 +5707,8 @@ function planEntryHtml(agenda, doc, opts) {
   // the deployment runs no code the AI writes (RCHENLAB/AiScientist#150). Shown before approval.
   const unavailable = (o.notAvailable || []).map((line) =>
     `<div class="plan-note unavailable">${planIcon("block")}<span>${planNoteMd(line)}</span></div>`).join("");
+  // What a RetiGene curation costs on the user's key and the cap "Run this plan" approves (#179).
+  const costs = planModelCostNotesHtml(o.modelCosts);
   const actions = o.pending
     ? `<button class="primary" data-plan="approve"${o.dirty ? ' disabled title="Apply or reset your edit first"' : ""}>${planIcon("play_arrow")}Run this plan</button>`
       + `<button class="secondary" data-plan="open">${planIcon("right_panel_open")}<span>Open plan</span></button>`
@@ -5607,7 +5719,7 @@ function planEntryHtml(agenda, doc, opts) {
       + `<button class="secondary small" data-plan="open">${planIcon("right_panel_open")}<span>View plan</span></button>`;
   return `<div class="plan-head"><span class="plan-head-icon">${planIcon("checklist")}</span>`
     + `<div><div class="plan-title">${o.pending ? "Proposed plan" : "Plan"}</div><div class="plan-sub">${sub}</div></div></div>`
-    + (o.pending ? planRevisedNote(revised) + refused + unavailable : "")
+    + (o.pending ? planRevisedNote(revised) + refused + unavailable + costs : "")
     + planDatasetsHtml(doc)
     + `<ol class="plan-entry-steps">${rows}</ol>`
     + `<div class="plan-actions-row">${actions}</div>`;
@@ -5977,7 +6089,8 @@ function showPlanPanel(agenda) {
   const c = activeChat();     // the buttons answer THIS chat's run, whatever is on screen later
   el.innerHTML = planEntryHtml(state.planAgenda, state.planDoc, { pending: true, revised: state.planRevisedSteps,
     problems: state.planProblems, dirty: !!state.planDraftYaml,
-    notAvailable: (state.planPrompt && state.planPrompt.notAvailable) || [] });
+    notAvailable: (state.planPrompt && state.planPrompt.notAvailable) || [],
+    modelCosts: (state.planPrompt && state.planPrompt.modelCosts) || [] });
   wirePlanEntry(el, c);
   // The whole plan is in the side panel: it opens the first time each version of the plan is shown
   // in its chat (also when it arrived while another chat was on screen), not on every redraw.
@@ -6036,7 +6149,7 @@ function chatPlanView(c = activeChat()) {
   if (state.planView) return { mode: "saved", ...state.planView, states: planStatesFor(s, state.planViewMsg, c) };
   if (c && c.plan && c.plan.kind === "plan") {
     return { mode: "review", agenda: c.plan.agenda || [], doc: c.plan.doc || null, revised: c.plan.revised || [],
-             estimate: c.plan.estimate || null };
+             estimate: c.plan.estimate || null, modelCosts: c.plan.modelCosts || [] };
   }
   if (c && c.answered) return { mode: "status", ...c.answered };
   const saved = s && [...s.messages].reverse().find((m) => m.kind === "plan" && m.plan);
@@ -6056,7 +6169,8 @@ function renderPlanPanel() {
   }
   host.innerHTML = `<div class="plan-card plan-sheet plan-panel-card" data-prompt="plan">`
     + planCardHtml(view.agenda || [], view.doc || null, view.revised || [],
-                   { mode: view.mode, status: view.status || "", estimate: view.estimate || null, states: view.states || null })
+                   { mode: view.mode, status: view.status || "", estimate: view.estimate || null,
+                     modelCosts: view.modelCosts || [], states: view.states || null })
     + `</div>`;
   wirePlanSteps(host, view.agenda || []);
   if (view.mode !== "review") return;
@@ -6186,9 +6300,10 @@ function planSavedMessage(p) {
     + `\nPlanned skills: ${planSkills(s).map(planSkillText).join("; ") || "No skill assigned"}`).join("");
   return { role: "assistant", kind: "plan",
            content: "## 📋 Research plan\n\n" + p.agenda.map((s, i) => `${i + 1}. ${s}`).join("\n")
-             + settings + provenance + planEstimateMarkdown(p.estimate),
+             + settings + provenance + planModelCostMarkdown(p.modelCosts) + planEstimateMarkdown(p.estimate),
            // The run it was approved for: its step marks come from that run only (#121).
-           plan: { agenda: p.agenda, doc: p.doc || null, estimate: p.estimate || null, status: "Approved",
+           plan: { agenda: p.agenda, doc: p.doc || null, estimate: p.estimate || null,
+                   ...(p.modelCosts && p.modelCosts.length ? { modelCosts: p.modelCosts } : {}), status: "Approved",
                    ...(p.run ? { run: p.run } : {}) } };
 }
 

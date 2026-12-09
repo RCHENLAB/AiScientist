@@ -67,7 +67,7 @@
   },
   {
     "name": "get_summary",
-    "description": "Summary rows ranked by pseudobulk CP10k. level: majorclass, celltype or region_class. Fields:\nn_cells, n_expressing, pct_expressing, mean_lognorm, pseudobulk_cp10k, n_donors, donor_median_cp10k,\ndonor_q25_cp10k, donor_q75_cp10k, frac_donors_detected, rank_pseudobulk.",
+    "description": "Summary rows ranked by pseudobulk CP10k. level: majorclass, celltype or region_class. Fields:\nn_cells, n_expressing, pct_expressing, mean_lognorm, pseudobulk_cp10k, n_donors, donor_median_cp10k,\ndonor_q25_cp10k, donor_q75_cp10k, frac_donors_detected, rank_pseudobulk. An atlas without a class\ncolumn has no majorclass or region_class table: majorclass then gives the celltype rows, with a note.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -104,7 +104,7 @@
   },
   {
     "name": "plot_dotplot",
-    "description": "scanpy dot plots by major class and by cell type (PDF with editable text, plus PNG).",
+    "description": "scanpy dot plots by major class and by cell type (PDF with editable text, plus PNG).\nA plot the atlas has no column for, or whose column has one value, is not drawn: see `skipped`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -121,7 +121,7 @@
   },
   {
     "name": "plot_violin",
-    "description": "scanpy violin plot of per-cell log1p(CP10k), all cells; groupby defaults to the class column.",
+    "description": "scanpy violin plot of per-cell log1p(CP10k), all cells; groupby defaults to the class column.\nAn atlas without a class column defaults to the cell-type column.",
     "inputSchema": {
       "type": "object",
       "properties": {

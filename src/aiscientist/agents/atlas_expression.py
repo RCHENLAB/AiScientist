@@ -17,11 +17,13 @@ from .mcp_bridge import READ_RESULT, PreparedCall
 
 SKILL = "explore-atlas-expression-with-aiscientist-mcp"
 
-# Runs in the pinned image, where the attached file is mounted. The Atlas server
-# (0.0.4) reads ATLAS_OBS_COLS by position -- class, cell type, region, donor --
-# and refuses a file that lacks any of the four, so every role gets a distinct
-# column the file has. Only HDF5 keys and category lists are read, never the
-# expression matrix or the per-cell values.
+# Runs in the pinned image, where the attached file is mounted. The Atlas server (0.0.5)
+# reads ATLAS_OBS_COLS by position -- class, cell type, region, donor. Cell type and donor are
+# required; class and region may be left empty, and the server then leaves out the tables and dot
+# plot that need them and says so. A role gets a column only when one is named or hinted for it, or,
+# for the two required roles, by category count; never a column with one value, which groups nothing
+# (Lens_scRNA's `dataset`, its class until 0.0.5). Only HDF5 keys and category lists are read, never
+# the expression matrix or the per-cell values.
 OBS_COLUMNS = '''import os
 import sys
 import h5py
@@ -29,17 +31,18 @@ import h5py
 ROLES = (
     ("class", ("majorclass", "major_class", "cell_class", "cellclass", "broad_cell_type",
                "broad_celltype", "class", "cell_category", "lineage"),
-     ("class", "major", "broad", "lineage", "compartment"), "few"),
+     ("class", "major", "broad", "lineage", "compartment"), None),
     ("cell type", ("celltype", "cell_type", "cell_type_annotation", "celltype_annotation",
                    "cell_subtype", "subtype", "subclass", "annotation", "cell_annotation"),
      ("type", "subclass", "annot", "cluster", "label"), "many"),
     ("region", ("tissue", "region", "tissue_region", "anatomical_region", "location", "site",
                 "organ"),
-     ("tissue", "region", "anatom", "location", "site", "organ"), "few"),
+     ("tissue", "region", "anatom", "location", "site", "organ"), None),
     ("donor", ("donor", "donor_id", "donorid", "subject", "subject_id", "individual",
                "patient", "patient_id", "sampleid", "sample_id", "sample"),
      ("donor", "subject", "individual", "patient", "sample", "library", "batch"), "many"),
 )
+CELL_ROLES = ("class", "cell type", "region")
 
 
 def normalized(name):
@@ -47,15 +50,19 @@ def normalized(name):
 
 
 # Columns about the donor or the sample, never about a cell. Step 3 never gives one
-# of them to class, cell type or region: HRCA_scRNA has no cell-type column, and
-# without this rule its 51 sample ids became the cell types.
+# of them to the cell type: HRCA_scRNA has no cell-type column, and without this
+# rule its 51 sample ids became the cell types. Nor a column about how the sample
+# was sequenced.
 SAMPLE_HINTS = ("donor", "subject", "individual", "patient", "sample", "library", "batch")
 DEMOGRAPHICS = {"age", "ageyear", "agegroup", "sex", "gender", "race", "ethnicity"}
+TECHNICAL = {"dataset", "datasetid", "study", "technology", "tech", "chemistry", "assay", "platform",
+             "protocol", "kit"}
 
 
 def about_cells(name):
     name = normalized(name)
-    return name not in DEMOGRAPHICS and not any(hint in name for hint in SAMPLE_HINTS)
+    return (name not in DEMOGRAPHICS and name not in TECHNICAL
+            and not any(hint in name for hint in SAMPLE_HINTS))
 
 
 def text(value):
@@ -90,40 +97,47 @@ for name in columns:
     lookup.setdefault(normalized(name), name)
 chosen = {}
 
+
+def free(role, column):
+    # A column groups cells only with two values or more; a text column's count is unknown.
+    return (column is not None and column not in chosen.values()
+            and (role not in CELL_ROLES or sizes[column] != 1))
+
+
 # 1. a column named for the role
 for role, aliases, _, _ in ROLES:
     for alias in aliases:
         column = lookup.get(normalized(alias))
-        if column is not None and column not in chosen.values():
+        if free(role, column):
             chosen[role] = column
             break
 # 2. a column whose name hints at the role
 for role, _, hints, _ in ROLES:
     if role not in chosen:
         for hint in hints:
-            column = next((c for c in columns if hint in normalized(c)
-                           and c not in chosen.values()), None)
+            column = next((c for c in columns if hint in normalized(c) and free(role, c)), None)
             if column is not None:
                 chosen[role] = column
                 break
-# 3. any other annotation: the fewest categories for class and region, the most
-#    for cell type and donor; text columns of unknown size count as many. Donor and
-#    sample columns, and demographics, are left to the donor role.
+# 3. the required roles from any other annotation, the most categories first (text
+#    columns of unknown size count as many): any annotation about cells for the cell
+#    type, any column left for the donor. Class and region stay empty: an unnamed
+#    column is no evidence of either, and the server leaves out what needs them.
 for role, _, _, size in ROLES:
-    if role not in chosen:
-        left = [c for c in columns if c not in chosen.values()
-                and (role == "donor" or about_cells(c))]
+    if role not in chosen and size == "many":
+        left = [c for c in columns if free(role, c) and (role == "donor" or about_cells(c))]
         if left:
-            many = lambda c: float("inf") if sizes[c] is None else sizes[c]
-            chosen[role] = (min if size == "few" else max)(left, key=many)
+            chosen[role] = max(left, key=lambda c: float("inf") if sizes[c] is None else sizes[c])
 
 roles = [role for role, _, _, _ in ROLES]
-if len(chosen) < len(roles):
+needed = [role for role, _, _, size in ROLES if size == "many" and role not in chosen]
+if needed:
     sys.exit(f"{os.path.basename(path)} has {len(columns)} text or category observation "
-             f"column(s) ({', '.join(columns) or 'none'}); the Atlas server needs four distinct "
-             "columns for class, cell type, region and donor")
-print("atlas observation columns: " + ", ".join(f"{r}={chosen[r]}" for r in roles), file=sys.stderr)
-print(",".join(chosen[r] for r in roles))
+             f"column(s) ({', '.join(columns) or 'none'}); none of them can be the "
+             f"{' or the '.join(needed)}, which the Atlas server needs")
+print("atlas observation columns: " + ", ".join(
+    f"{r}={chosen[r]}" if r in chosen else f"{r}=(none: left out)" for r in roles), file=sys.stderr)
+print(",".join(chosen.get(r, "") for r in roles))
 '''
 
 # Runs inside the image after a successful CLI call. Checkpoints stay in work/;
