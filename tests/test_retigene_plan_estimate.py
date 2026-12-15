@@ -25,6 +25,7 @@ from aiscientist.agents import retigene
 from aiscientist.agents.plan_doc import PlanDoc, PlanStep, dump_plan_yaml, parse_plan_yaml, pin_args, with_settings
 from aiscientist.gateway import curation_estimate as ce
 from aiscientist.gateway import mcp_model_relay, saved_plans
+from aiscientist.gateway.curation_cap import UserCaps
 
 ESTIMATE = {"genes": 312, "sentences": 2400, "calls": [1190, 1350], "input_tokens": [900000, 1200000],
             "output_tokens": [380000, 560000], "cost_usd": [0.214, 0.381], "minutes": [4.1, 6.2]}
@@ -197,20 +198,21 @@ def test_an_estimate_not_back_in_time_leaves_the_budgets_cap_and_is_added_to_the
     pushed: list = []
 
     def fill(key, summary):                                      # what the gateway does (fill_late_estimate)
-        prompt = saved_plans.update_prompt(tmp_path, lambda p: ce.fill_prompt(p, key, summary))
-        if prompt is not None:
-            pushed.append(prompt["model_costs"])
+        waiting = saved_plans.update_waiting(tmp_path, lambda p, y: ce.fill_card(p, y, key, summary))
+        if waiting is not None:
+            pushed.append(waiting["prompt"]["model_costs"])
 
     assert ce.follow_late(entries, est, fill) == 1 and pushed == []
     gate.set()                                                   # it comes back after the card was shown
     [late] = _wait_for(pushed)[0]
     assert late["state"] == "ESTIMATE" and late["late"] is True and late["cost_usd"] == [0.214, 0.381]
-    assert (late["cap_usd"], late["cap_source"], late["starts"]) == (4.0, "budget", True)
+    assert (late["cap_usd"], late["cap_source"], late["starts"]) == (0.6, "estimate", True)   # the same rule
     assert "estimate_key" not in late and "error" not in late
     assert saved_plans.build_prompt(tmp_path)["model_costs"] == [late]   # a reload shows it too
-    current = saved_plans.load(tmp_path)                         # the plan being approved did not change
+    current = saved_plans.load(tmp_path)                         # the same version, with that cap in its step
     assert current["version"] == 1 and current["state"] == "shown"
-    assert parse_plan_yaml(current["yaml"]).steps[1].settings == {}
+    assert parse_plan_yaml(current["yaml"]).steps[1].settings == {"max_cost_usd": 0.6}
+    assert current["payload"] == parse_plan_yaml(text).agenda()
     assert len(calls.args) == 1
 
 
@@ -218,12 +220,14 @@ def test_a_late_estimate_leaves_an_answered_card_alone_and_says_what_came_back(t
     waiting = {"step": 2, "id": "s2", "state": "PENDING", "error": "x", "cap_usd": 4.0, "cap_source": "budget",
                "estimate_key": "k"}
     summary = retigene.estimate_summary(server_out())
-    assert ce.fill_prompt({"model_costs": [waiting]}, "other", summary) is None
-    assert ce.fill_prompt({"model_costs": [{**waiting, "state": "ESTIMATE"}]}, "k", summary) is None
-    assert ce.fill_prompt({"model_costs": [waiting]}, "k", {"state": "STOPPED"}) is None
+    text = plan_yaml()
+    assert ce.fill_card({"model_costs": [waiting]}, text, "other", summary) is None
+    assert ce.fill_card({"model_costs": [{**waiting, "state": "ESTIMATE"}]}, text, "k", summary) is None
+    assert ce.fill_card({"model_costs": [waiting]}, text, "k", {"state": "STOPPED"}) is None
     saved_plans.save(tmp_path, plan_yaml(), source="draft", state="approved", prompt={"model_costs": [waiting]})
-    assert saved_plans.update_prompt(tmp_path, lambda p: ce.fill_prompt(p, "k", summary)) is None
-    assert ce.late_entry(waiting, {**summary, "cost_usd": [3.0, 6.0]})["starts"] is False
+    assert saved_plans.update_waiting(tmp_path, lambda p, y: ce.fill_card(p, y, "k", summary)) is None
+    over = ce.late_entry(waiting, {**summary, "cost_usd": [3.0, 6.0]})
+    assert (over["cap_usd"], over["starts"]) == (4.0, False)      # never more than the card showed
     failed = ce.late_entry(waiting, {"state": "ERROR", "error": "MCP retigene-rag: down"})
     assert failed["state"] == "ERROR" and failed["cap_usd"] == 4.0 and failed["late"] is True
     assert "cap_usd" not in ce.late_entry(waiting, {"state": "REUSED", "curation_id": "c"})
@@ -309,11 +313,11 @@ def test_the_card_and_the_approved_plan_keep_the_estimate_and_the_cap(tmp_path):
     assert approved.steps[1].settings["max_cost_usd"] == 0.6
 
 
-def test_a_cap_the_plan_states_is_kept_and_a_curation_above_its_cap_is_flagged():
+def test_a_cap_the_user_set_is_kept_and_a_curation_above_its_cap_is_flagged():
     stated = plan_yaml(PlanStep(id="c", text="Run `submit_curation` with max_cost_usd 0.25.",
                                 tool="submit_curation", settings={"max_cost_usd": 0.25}))
-    entries, out = costs(stated, priced())
-    assert (entries[0]["cap_usd"], entries[0]["cap_source"], entries[0]["starts"]) == (0.25, "plan", False)
+    entries, out = costs(stated, priced(), user=UserCaps(request="HI genes, for at most $0.25"))
+    assert (entries[0]["cap_usd"], entries[0]["cap_source"], entries[0]["starts"]) == (0.25, "user", False)
     assert out == stated                                         # nothing to write: the plan has its cap
     entries, out = costs(plan_yaml(), priced(cap=0.3))           # less budget left than the estimate's top
     assert (entries[0]["cap_usd"], entries[0]["starts"]) == (0.3, False)
@@ -460,12 +464,13 @@ def test_the_card_says_the_estimate_is_not_finished_and_adds_it_when_it_comes_ba
             in out["card"])
     assert "estimate not finished; running this plan approves up to <strong>$4.00</strong>" in out["entry"]
     gate.set()
-    late = ce.late_entry(pending[0], est.result({}, pending[0]["estimate_key"], wait_s=5))
-    out = _render([late])
-    assert "about <strong>$0.21–$0.38</strong>" in out["card"] and "came back after the plan was shown" in out["card"]
-    assert "approves up to <strong>$4.00</strong> (what is left of your budget" in out["card"]
     block = out["card"][out["card"].index("Model cost"):]
     assert "<code>max_cost_usd</code> of step 2" not in block    # the budget's cap is no step setting
+    late = ce.late_entry(pending[0], est.result({}, pending[0]["estimate_key"], wait_s=5))
+    out = _render([late])
+    assert "about <strong>$0.21–$0.38</strong>" in out["card"]
+    assert "came back after the plan was shown; the cap is now set from it." in out["card"]
+    assert "approves up to <strong>$0.60</strong> (<code>max_cost_usd</code> of step 2" in out["card"]
 
 
 UPDATE_HARNESS = r"""
@@ -475,10 +480,14 @@ const escapeHtml = __ESCAPE__;
 const notes = [0, 1].map((i) => ({ i, removed: false, remove() { this.removed = true; } }));
 const inserted = [];
 notes[0].insertAdjacentHTML = (where, html) => inserted.push([where, html]);
-const entry = { isConnected: true, querySelectorAll: (sel) => (sel === ".plan-note.model-cost" ? notes : []) };
+const sub = { textContent: "old" };
+const entry = { isConnected: true, querySelectorAll: (sel) => (sel === ".plan-note.model-cost" ? notes : []),
+  querySelector: (sel) => (sel === ".plan-sub" ? sub : null) };
 const block = { outerHTML: "old" };
-const panel = { querySelector: (sel) => (sel === ".plan-model-cost" ? block : null) };
+const panel = { querySelector: (sel) => (sel === ".plan-model-cost" ? block : null), contains: () => false };
+let drawn = 0, drafts = 0;
 const sandbox = { state: { planCardEl: entry }, escapeHtml, chatVisible: () => true, saveRunOwners() {},
+  document: { activeElement: null }, renderPlanPanel() { drawn += 1; }, savePlanDraft() { drafts += 1; },
   $: (id) => (id === "planPanel" ? panel : null),
   renderMarkdown: (s) => escapeHtml(s).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>") };
 const api = vm.runInNewContext(src + "\n;({ updatePlanModelCosts })", sandbox);
@@ -487,8 +496,19 @@ const c = { plan: { kind: "plan", run: "r1", modelCosts: [] }, planPending: true
 api.updatePlanModelCosts(c, { run_id: "r0", model_costs: costs });    // another run's card: left alone
 const ignored = c.plan.modelCosts.length === 0 && !inserted.length;
 api.updatePlanModelCosts(c, { run_id: "r1", model_costs: costs });
-console.log(JSON.stringify({ ignored, costs: c.plan.modelCosts, inserted, removed: notes.map((n) => n.removed),
-                             block: block.outerHTML }));
+const first = { ignored, costs: c.plan.modelCosts, inserted: [...inserted], removed: notes.map((n) => n.removed),
+                block: block.outerHTML, drawn };
+// with the plan the estimate leaves: its document and steps replace the waiting one's
+const plan = { yaml: "plan: 1\n# 0.6\n", steps: [{ id: "s2", tool: "submit_curation", settings: { max_cost_usd: 0.6 } }] };
+c.plan.agenda = ["old text"]; c.plan.doc = { yaml: "plan: 1\n", steps: [] };
+c.planShown = JSON.stringify([c.plan.agenda, c.plan.doc.yaml]);
+api.updatePlanModelCosts(c, { run_id: "r1", model_costs: costs, agenda: ["new text"], plan });
+const second = { doc: c.plan.doc, agenda: c.plan.agenda, base: c.planDraftBase, drawn, drafts, sub: sub.textContent,
+                 shown: c.planShown === JSON.stringify([["new text"], plan.yaml]) };
+// while a value is being typed on the card, the side panel is not drawn again
+c.planInlineFinish = () => {}; block.outerHTML = "old";
+api.updatePlanModelCosts(c, { run_id: "r1", model_costs: costs, agenda: ["new text"], plan });
+console.log(JSON.stringify({ ...first, second, typing: { drawn, block: block.outerHTML } }));
 """.replace("__ESCAPE__", ESCAPE)
 
 
@@ -497,7 +517,7 @@ def test_a_late_estimate_replaces_the_cards_cost_lines_where_they_are():
     if node is None:
         pytest.skip("node is not installed")
     late = {"step": 2, "id": "s2", "model": "claude-haiku-5-5", "metered": True, "late": True,
-            **retigene.estimate_summary(server_out()), "cap_usd": 4.0, "cap_source": "budget", "starts": True}
+            **retigene.estimate_summary(server_out()), "cap_usd": 0.6, "cap_source": "estimate", "starts": True}
     source = APP_JS.read_text(encoding="utf-8")
     block = source[source.index("function planStepParts"):source.index("function showPlanPanel")]
     import os
@@ -509,6 +529,12 @@ def test_a_late_estimate_replaces_the_cards_cost_lines_where_they_are():
     assert out["removed"] == [True, True] and out["inserted"][0][0] == "beforebegin"
     assert "plan-note model-cost" in out["inserted"][0][1] and "about $0.21–$0.38" in out["inserted"][0][1]
     assert "plan-model-cost" in out["block"] and "came back after the plan was shown" in out["block"]
+    second = out["second"]
+    assert second["doc"]["steps"][0]["settings"] == {"max_cost_usd": 0.6} and second["agenda"] == ["new text"]
+    assert second["base"] == second["doc"]["yaml"] and second["drafts"] == 1 and second["shown"] is True
+    assert "1 setting passed to the tools as written" in second["sub"]
+    assert (out["drawn"], second["drawn"], out["typing"]["drawn"]) == (0, 1, 1)
+    assert "plan-model-cost" in out["typing"]["block"]
     source_handler = source[source.index('case "plan_model_costs"'):][:80]
     assert "updatePlanModelCosts(c, msg)" in source_handler and '"plan_model_costs"' in source[
         source.index("const RUN_SCOPED"):source.index("const RUN_SCOPED") + 400]
@@ -521,6 +547,10 @@ def test_with_settings_changes_only_the_steps_it_names():
     out = with_settings(text, {"s2": {"max_cost_usd": 1.5}})
     assert [s.settings for s in parse_plan_yaml(out).steps] == [{}, {"max_cost_usd": 1.5}, {}]
     assert out.count("runs_on: hpc:literature") == 3
+    gone = with_settings(out, {"s2": {"max_cost_usd": None}}, texts={"s1": "**Search** — Nothing."})
+    steps = parse_plan_yaml(gone).steps                          # None takes the setting off the step
+    assert [s.settings for s in steps] == [{}, {}, {}] and steps[0].text == "**Search** — Nothing."
+    assert steps[1].text == parse_plan_yaml(text).steps[1].text
 
 
 def test_the_gateway_finds_the_runs_curation_tool(monkeypatch):

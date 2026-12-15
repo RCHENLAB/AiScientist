@@ -140,25 +140,29 @@ def save(art: Path, plan_yaml: str, *, source: str, state: str = "shown",
         return {**metadata, "yaml": document, "filename": filename}
 
 
-def update_prompt(art: Path, change: Callable[[dict[str, Any]], "dict[str, Any] | None"]) -> dict[str, Any] | None:
-    """Change the card of the version still waiting for review, in its own file: ``change(prompt)`` returns
-    the new card or None to leave it. The plan document and the version stay as they are (a late cost
-    estimate is added to the card the user is reading, not to a new version). Returns the new card, or None
-    when nothing waits or nothing changed."""
+def update_waiting(art: Path, change: Callable[[dict[str, Any], str], "tuple[dict[str, Any], str] | None"],
+                   ) -> dict[str, Any] | None:
+    """Change the version still waiting for review, in its own file: ``change(prompt, yaml)`` returns the new
+    card and plan document, or None to leave them. It stays the same version (a late cost estimate, and the
+    cap it sets, go onto the plan the user is reading). Returns the version as :func:`load` reads it, or
+    None when nothing waits or nothing changed."""
     import yaml
 
     with lock(art):
         current = load(art)
         if current is None or current.get("state") != "shown":
             return None
-        prompt = change(dict(current.get("prompt") or {}))
-        if prompt is None:
+        changed = change(dict(current.get("prompt") or {}), current["yaml"])
+        if changed is None:
             return None
+        prompt, document = changed[0], _document(changed[1])
         review = {k: v for k, v in current.items() if k not in ("yaml", "filename")}
         review["prompt"] = prompt
+        if document != current["yaml"] and current["kind"] == "agenda":
+            review["payload"] = parse_plan_yaml(document).agenda()
         record = yaml.safe_dump({"_review": review}, allow_unicode=True, sort_keys=False)
-        _write(Path(art) / "plan" / current["filename"], current["yaml"] + _RECORD_MARK + record)
-        return prompt
+        _write(Path(art) / "plan" / current["filename"], document + _RECORD_MARK + record)
+        return {**review, "yaml": document, "filename": current["filename"]}
 
 
 def build_prompt(art: Path) -> dict[str, Any] | None:

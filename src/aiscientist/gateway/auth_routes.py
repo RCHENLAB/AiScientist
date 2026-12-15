@@ -12,6 +12,7 @@ import json as _json
 import os
 import re
 import secrets
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -1226,33 +1227,58 @@ def add_message(cid: int, req: MessageCreate, request: Request) -> dict:
             req.meta = {**req.meta, "images": chat_images.resolve(user.username, cid, req.meta["images"])}
         except chat_images.ChatImageError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-    with session_scope() as s:
+    with _MESSAGE_LOCK, session_scope() as s:
         conv = _owned_conversation(s, cid, user.id)
-        # An answer is saved by every window that showed it: two windows of one account share a
-        # session, and a reconnect replays a finished answer to a window that may not have seen it.
-        # The answer's stream id makes the second save return the first instead of a duplicate.
-        stream_id = (req.meta or {}).get("stream_id") if isinstance(req.meta, dict) else None
-        if stream_id:
-            recent = s.scalars(select(Message).where(Message.conversation_id == cid)
-                               .order_by(Message.seq.desc()).limit(50)).all()
-            for m in recent:
-                try:
-                    if (m.kind == (req.kind or "text") and m.meta
-                            and _json.loads(m.meta).get("stream_id") == stream_id):
-                        return {"message": m.public(), "duplicate": True}
-                except (ValueError, AttributeError):
-                    continue
-        next_seq = (s.scalar(select(func.max(Message.seq)).where(Message.conversation_id == cid)) or 0) + 1
-        msg = Message(
-            conversation_id=cid, role=req.role, content=req.content or "",
-            kind=(req.kind or "text"),
-            meta=_json.dumps(req.meta) if req.meta is not None else None,
-            seq=next_seq,
-        )
-        s.add(msg)
-        conv.updated_at = _dt.datetime.now(_dt.timezone.utc)   # bump so the sidebar re-sorts to top
-        s.commit()
-        return {"message": msg.public()}
+        msg, duplicate = _append_message(s, conv, req.role, req.content, req.kind, req.meta)
+        return {"message": msg.public(), **({"duplicate": True} if duplicate else {})}
+
+
+#: One message is appended at a time: the check for a copy already saved and the insert after it
+#: must not interleave, or a page's save and the gateway's save of the same answer both get in.
+_MESSAGE_LOCK = threading.Lock()
+
+
+def _append_message(s, conv: Conversation, role: str, content: str | None, kind: str | None,
+                    meta: dict | None) -> tuple[Message, bool]:
+    """Append a message to ``conv`` (caller holds ``_MESSAGE_LOCK``) and return it, or the copy already
+    saved and True. An answer is saved by the gateway when its run ends (``save_run_message``) and by
+    every window that showed it: two windows of one account share a session, and a reconnect replays a
+    finished answer to a window that may not have seen it. The answer's stream id, with its kind, makes
+    every save after the first return the first instead of a duplicate."""
+    kind = kind or "text"
+    stream_id = meta.get("stream_id") if isinstance(meta, dict) else None
+    if stream_id:
+        recent = s.scalars(select(Message).where(Message.conversation_id == conv.id)
+                           .order_by(Message.seq.desc()).limit(50)).all()
+        for m in recent:
+            try:
+                if m.kind == kind and m.meta and _json.loads(m.meta).get("stream_id") == stream_id:
+                    return m, True
+            except (ValueError, AttributeError):
+                continue
+    next_seq = (s.scalar(select(func.max(Message.seq)).where(Message.conversation_id == conv.id)) or 0) + 1
+    msg = Message(conversation_id=conv.id, role=role, content=content or "", kind=kind,
+                  meta=_json.dumps(meta) if meta is not None else None, seq=next_seq)
+    s.add(msg)
+    conv.updated_at = _dt.datetime.now(_dt.timezone.utc)   # bump so the sidebar re-sorts to top
+    s.commit()
+    return msg, False
+
+
+def save_run_message(user_id: int, conversation_id: Any, message: dict) -> bool:
+    """Save a run's message (``run_history``: its reply, its files) to the account's chat it ran in,
+    as the page would. False when that chat is not this account's (or is gone), or when the chat
+    already holds the message — the page saved it first."""
+    cid = str(conversation_id or "")
+    if not cid.isdigit():
+        return False
+    with _MESSAGE_LOCK, session_scope() as s:
+        conv = s.get(Conversation, int(cid))
+        if conv is None or conv.user_id != user_id:
+            return False
+        _, duplicate = _append_message(s, conv, message.get("role") or "assistant", message.get("content"),
+                                       message.get("kind"), message.get("meta"))
+        return not duplicate
 
 
 # --- admin: user management --------------------------------------------------
