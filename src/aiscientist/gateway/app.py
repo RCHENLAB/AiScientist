@@ -41,6 +41,7 @@ from . import storage_delete              # the Storage tab's Delete, as a Slurm
 from . import shared_llm                  # the lab's shared reasoning-model server and its keeper
 from . import slurm_job                   # the Slurm lifecycle; its job states go to the run's chat
 from . import run_steps                   # step states on the plan cards, the run's tool-call record (#121)
+from . import run_history                 # a run's reply and files, saved to its chat by the gateway
 from . import staging                     # background copies of uploads to HPC3
 from . import upload_storage, dataset_storage
 from . import upload_log                  # what happened to each upload, per user
@@ -692,12 +693,37 @@ class Connection:
             payload["message"] = redact_server_paths(str(payload["message"]))
         run = run or self._tag_run()
         self._tag(payload, run)
+        # Whether this run's turn was still open before this event: its reply is saved once, on the
+        # event that ends it.
+        open_turn = run is not None and run.stream is not None and run.stream.get("status") == "running"
         self._track_stream(payload, run)
+        if payload.get("type") in run_history.SAVED_TYPES:
+            self._save_to_chat(payload, run, open_turn)
         if run is not None and run.monitor is not None:
             if payload.get("type") == "artifacts":
                 run.monitor.mark_result_ready()
             run.monitor.observe_push(payload)
         self._publish(payload)
+
+    def _save_to_chat(self, payload: dict[str, Any], run: RunState | None, open_turn: bool) -> None:
+        """Save the message a run's event ends its turn with (its reply, or its files) to the account's
+        chat the run belongs to, before the event is sent: the reply reaches the chat's history with no
+        window connected, and a window that saves it too gets back this copy (``run_history``). Only a
+        run's own turn is saved, never the connection's stream of a run that has none. Never raises: a
+        failed save leaves the page's save, as before."""
+        if not (_AUTH_ENABLED and self.app_user_id) or run is None or run.stream is None:
+            return
+        if payload.get("type") == "artifacts":
+            message = run_history.artifacts_message(run.stream, payload)
+        else:
+            message = run_history.answer_message(run.stream, payload) if open_turn else None
+        if message is None:
+            return
+        try:
+            auth_routes.save_run_message(int(self.app_user_id),
+                                         run.conversation_id or run.stream.get("conversation_id"), message)
+        except Exception as exc:  # noqa: BLE001 - the page saves it too; the run goes on either way
+            print(f"[history] run {run.run_id or '?'}: {payload.get('type')} not saved: {type(exc).__name__}: {exc}")
 
     # -- legacy per-run accessors (proxy to the active run) -----------------
     # Kept so the ~30 call sites that historically used one connection-wide event keep working — they
@@ -763,7 +789,8 @@ class Connection:
                            "artifacts": None, "error": "", "status_label": "",
                            "run_id": payload.get("run_id"),
                            "conversation_id": payload.get("conversation_id"),
-                           "stream_id": payload.get("stream_id"), "run_complete": None}
+                           "stream_id": payload.get("stream_id"), "run_complete": None,
+                           "started_at": time.time()}
             if run is not None:
                 run.stream = self.stream
             return
@@ -16838,7 +16865,9 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         # AISCIENTIST_PLAN_YAML is off) and ``plan_problems`` why the last edit of it was refused —
         # shown on the next card and cleared, since they describe that one attempt.
         run_flags: dict[str, Any] = {"plan_cancelled": False, "plan_timed_out": False,
-                                     "plan_revised": [], "plan_doc": None, "plan_problems": []}
+                                     "plan_revised": [], "plan_doc": None, "plan_problems": [],
+                                     # The saved plan this session answers, and what the reply asked to change.
+                                     "plan_answered": None, "plan_change": ""}
 
         # The plan's estimate of time, CPU/GPU hours and cost (RCHENLAB/AiScientist issue 25), kept
         # with the run so its actual usage is shown next to it at the end. Advice only: when it
@@ -16861,7 +16890,8 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
         # is spent (RCHENLAB/AiScientist#179). Its estimate is an HPC3 job: started when the first draft
         # names the curation, waited for at most 90 s when the card is shown (later, it is added to the
         # card when it comes back), kept for later plans with the same terms and model (curation_estimate).
-        from . import curation_estimate
+        # The cap is set from it unless the user set one (curation_cap).
+        from . import curation_cap, curation_estimate
         from ..agents import retigene as _retigene
         _curation = curation_estimate.curation_tool(scientist.catalog)
         # The tool's own executor, not instrument_catalog's wrapper: a one-minute estimate recorded as a
@@ -16877,6 +16907,18 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                                                index=_retigene.configured_index(), model=binding.model,
                                                rates=binding.rates)
 
+        def user_caps() -> "curation_cap.UserCaps":
+            # What the user said and did about the cap: the request (with the answers that led to a first
+            # draft), what the latest reply asked to change, and the plan the user answered or edited.
+            answered = run_flags["plan_answered"] or {}
+            drafted = answered.get("kind") == "agenda"
+            words = [req.question, *([] if drafted else lab_obj.plan_context.get("feedback") or [])]
+            return curation_cap.UserCaps(
+                request="\n".join(str(w) for w in words), change=run_flags["plan_change"],
+                before=answered.get("yaml") if drafted else None,
+                costs=tuple((answered.get("prompt") or {}).get("model_costs") or ()) if drafted else (),
+                edited=(saved_decision or {}).get("plan_yaml"))
+
         def curation_costs(doc_yaml: str) -> "tuple[list[dict[str, Any]], str]":
             if _curation is None:
                 return [], doc_yaml
@@ -16886,7 +16928,7 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                     doc_yaml, tool=_curation[0].name, question=req.question,
                     binding=lambda: _retigene_relay_binding(conn), estimator=curation_estimator,
                     key_of=curation_key, wait_s=wait_s,
-                    should_stop=run.chat_stop.is_set, ceiling_usd=CORPUS_SCAN_MAX_COST_USD,
+                    should_stop=run.chat_stop.is_set, ceiling_usd=CORPUS_SCAN_MAX_COST_USD, user=user_caps(),
                     on_wait=lambda: say_key("Estimating the RetiGene curation's model cost on HPC3 before "
                                             f"the plan is shown (at most {round(wait_s)} s)…"))
             except Exception as exc:  # noqa: BLE001 - never stops a plan
@@ -16894,16 +16936,22 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 return [], doc_yaml
 
         def fill_late_estimate(key: str, summary: dict[str, Any]) -> None:
-            # An estimate that came back after the card was shown: into the waiting card's file, so a
-            # reload shows it, and onto the card on screen. Nothing when the card was answered meanwhile.
+            # An estimate that came back after the card was shown: into the waiting plan's file with the cap
+            # it sets, so a reload shows it and "Run this plan" approves it, and onto the card on screen.
+            # Nothing when the card was answered meanwhile.
             from . import saved_plans
             try:
-                prompt = saved_plans.update_prompt(art, lambda p: curation_estimate.fill_prompt(p, key, summary))
+                waiting = saved_plans.update_waiting(
+                    art, lambda prompt, yaml: curation_estimate.fill_card(prompt, yaml, key, summary))
+                card = saved_plans.build_prompt(art) if waiting is not None else None
             except (OSError, ValueError) as exc:
                 print(f"[lab] late curation estimate not shown: {exc}")
                 return
-            if prompt is not None:
-                conn.push({"type": "plan_model_costs", "model_costs": prompt.get("model_costs") or []}, run=run)
+            if card is None:
+                return
+            write_readable_plan(waiting["yaml"], card["agenda"])
+            conn.push({"type": "plan_model_costs", "model_costs": card.get("model_costs") or [],
+                       "agenda": card["agenda"], "plan": card["plan"]}, run=run)
 
         def start_curation_estimate(agenda: list[str]) -> None:
             if _curation is None or curation_estimator is None:
@@ -16998,6 +17046,11 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 run_flags["plan_revised"] = [n for n in (ev.get("steps") or []) if isinstance(n, int)]
             elif t == "plan_edit_rejected":
                 run_flags["plan_problems"] = [str(x) for x in (ev.get("problems") or [])]
+            elif t == "plan_reply_read":
+                run_flags["plan_change"] = " ".join(str(p.get("text") or "") for p in ev.get("parts") or []
+                                                    if isinstance(p, dict) and p.get("kind") == "change")
+            elif t == "plan_refused":
+                run_flags["plan_change"] = ""          # nothing was changed, the cap included
             elif t == "plan_answer":
                 run_flags["plan_answer"] = {"question": ev.get("question"), "answer": ev.get("answer")}
             elif t == "plan_cancelled":
@@ -17040,8 +17093,20 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                              self_sourced=lab_obj.self_sourced, extra=session_meta, strict=True)
             _remember_planned_run(conn, run)
 
+        def write_readable_plan(doc_yaml: str, agenda: list[str]) -> None:
+            from ..agents.plan_doc import PlanError, parse_plan_yaml
+            # The readable copy is a convenience: a plan it cannot render must still be saved.
+            try:
+                (art / "report").mkdir(parents=True, exist_ok=True)
+                (art / "report" / "plan.md").write_text(
+                    f"# Research plan\n\n**Question:** {req.question}\n\n"
+                    + _readable_plan_steps(parse_plan_yaml(doc_yaml).to_public(), agenda),
+                    encoding="utf-8")
+            except (PlanError, OSError) as exc:
+                print(f"[plan] readable plan.md not written: {exc}")
+
         def plan_review(kind: str, payload: Any) -> dict[str, Any]:
-            from ..agents.plan_doc import PlanDoc, PlanStep
+            from ..agents.plan_doc import PlanDoc, PlanStep, parse_plan_yaml
             from . import saved_plans
 
             # No card is visible until both its inputs and its document are durable.
@@ -17051,8 +17116,13 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
             if not doc_yaml:
                 doc_yaml = PlanDoc(req.question, tuple(
                     PlanStep(id=f"s{i}", text=text) for i, text in enumerate(agenda, 1))).to_yaml()
-            # A curation's model cost and its cap, written into the step the plan approves.
+            # A curation's model cost and its cap, written into the step the plan approves and its text.
             model_costs, doc_yaml = curation_costs(doc_yaml) if kind == "agenda" else ([], doc_yaml)
+            if model_costs:
+                restated = curation_cap.restated_agenda(agenda, parse_plan_yaml(doc_yaml))
+                if restated != agenda:
+                    agenda = payload = restated
+                    save_plan_state(agenda)
             source = "draft"
             if saved_decision:
                 source = "edit" if saved_decision["action"] == "edit" else "reply"
@@ -17080,16 +17150,7 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 # An estimate still in the HPC3 queue is added to this card when it comes back.
                 curation_estimate.follow_late(model_costs, curation_estimator, fill_late_estimate)
             if kind == "agenda":
-                from ..agents.plan_doc import PlanError, parse_plan_yaml
-                # The readable copy is a convenience: a plan it cannot render must still be saved.
-                try:
-                    (art / "report").mkdir(parents=True, exist_ok=True)
-                    (art / "report" / "plan.md").write_text(
-                        f"# Research plan\n\n**Question:** {req.question}\n\n"
-                        + _readable_plan_steps(parse_plan_yaml(doc_yaml).to_public(), agenda),
-                        encoding="utf-8")
-                except (PlanError, OSError) as exc:
-                    print(f"[plan] readable plan.md not written: {exc}")
+                write_readable_plan(doc_yaml, agenda)
             card = saved_plans.build_prompt(art)
             _finish_run_record(conn, run_id, "awaiting_plan", str(art), "Plan waiting for review.")
             conn.push({**card, "saved": True})
@@ -17154,6 +17215,7 @@ async def _run_lab(conn: Connection, req: LabRequest, *,
                 want_plan_review = False
                 _finish_run_record(conn, run_id, "running", str(art), None)
             else:
+                run_flags["plan_answered"] = current
                 saved_args.update(saved_plan=doc, saved_plan_decision=saved_decision,
                                   saved_plan_kind=current["kind"],
                                   saved_plan_payload=current.get("payload"))

@@ -206,13 +206,16 @@ release holds its skill with the same image digest.
   state directory for the same server, index, terms, model and prices, so the same curation is
   not estimated twice. An estimate not back by then does not hold the card: the step says its
   estimate is not finished, its cap is what is left of the budget (at most
-  `AISCIENTIST_CORPUS_SCAN_MAX_COST_USD`, $20, a curation), and the estimate is added to the waiting
-  card when it comes back, with the cap the card was shown with; approval never waits for it.
+  `AISCIENTIST_CORPUS_SCAN_MAX_COST_USD`, $20, a curation), and when the estimate comes back it is added
+  to the waiting card and sets the cap; approval never waits for it.
   The cap is the estimate's upper end with half again as headroom, rounded up
-  to $0.05, at least $0.50, never past what is left of the user's budget; a cap the plan states
-  is kept. It is written into the step's settings as `max_cost_usd`, which the run applies as an
-  approved setting: the server does not start a curation whose estimate is above it, and the relay
-  stops answering at it. A spike allowance for that amount is announced for the key while the job
+  to $0.05, at least $0.50, never past what is left of the user's budget, unless the user set one: an
+  amount written as a cap in the request or in a reply to the plan, or a value changed on the card
+  (0 there gives it back to the estimate). A `max_cost_usd` the planner wrote into the step on its
+  own does not count (`gateway/curation_cap.py`). The cap is written into the step's settings as
+  `max_cost_usd`, which the run applies as an approved setting, and a cap the step's text states is
+  set to the same amount: the server does not start a curation whose estimate is above it, and the
+  relay stops answering at it. A spike allowance for that amount is announced for the key while the job
   runs. On the lab's shared model or the session's GPU there is no estimate job, and the card says
   the curation costs nothing on the API account.
 - **Cache.** Model replies are kept in the user's tool cache

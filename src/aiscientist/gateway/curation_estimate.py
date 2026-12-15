@@ -10,13 +10,15 @@ on the user's own priced key that is their money. The server prices a curation w
   the plan is still being reviewed (:func:`start_early`), and the card waits for it when it is shown, until
   ``AISCIENTIST_CURATION_ESTIMATE_WAIT_S`` (90 s) after it started (:func:`plan_costs`). An estimate still in the HPC3 queue then
   does not hold the card: the step shows "estimate not finished" and the cap that applies without one (what is
-  left of the budget, at most $20), and the estimate is added to the card when it comes back
-  (:func:`follow_late`, :func:`fill_prompt`); approving the plan never waits for it.
+  left of the budget, at most $20). When it comes back it is added to the waiting card, and the cap is then
+  set from it (:func:`follow_late`, :func:`fill_card`); approving the plan never waits for it.
 - An estimate is the same for everyone with the same server, index, terms, model and prices, so it is kept a
   week (:class:`EstimateCache`, in the state directory): a later plan with the same curation shows it with no
   job at all.
-- The card shows the estimate and the cap the plan is approved with. The cap is written into the curation
-  step's settings (``max_cost_usd``), which the run applies whatever the model sends, so approving the plan
+- The card shows the estimate and the cap the plan is approved with: the estimate's upper end with headroom
+  (``retigene.approved_cap``), or the cap the user set (``curation_cap.UserCaps``). A ``max_cost_usd`` the
+  planner wrote into the step on its own is a guess and does not count. The cap is written into the curation
+  step's settings, which the run applies whatever the model sends, so approving the plan
   approves that cost; the server does not start a curation whose estimate is above it, and the relay stops
   answering at it (``RetigeneAdapter.prepare``).
 """
@@ -31,10 +33,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from ..agents import retigene
 from ..agents.plan_doc import PlanError, parse_plan_yaml, with_settings
+from .curation_cap import SETTING, UserCaps, positive, restate
 
 #: How long the plan card waits for an estimate that is still running (its HPC3 queue included).
 DEFAULT_WAIT_S = 90.0
@@ -239,14 +242,6 @@ class Estimator:
         return dict(job["summary"])
 
 
-def _positive(value: Any) -> "float | None":
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    return value if 0 < value < float("inf") else None
-
-
 def _curation_steps(doc_yaml: str, tool: str) -> list:
     """``[(number, step)]`` of the plan's curations that spend: the steps running ``tool`` that are not an
     estimate alone. [] for a document that does not parse (the card shows it without a cost then)."""
@@ -282,13 +277,18 @@ def plan_costs(doc_yaml: str, *, tool: str, question: str, binding: Callable[[],
                estimator: "Estimator | None", key_of: Callable[[dict, Any], str], wait_s: float,
                should_stop: "Callable[[], bool] | None" = None,
                on_wait: "Callable[[], None] | None" = None,
-               ceiling_usd: "float | None" = None) -> "tuple[list[dict], str]":
+               ceiling_usd: "float | None" = None,
+               user: "UserCaps | None" = None) -> "tuple[list[dict], str]":
     """``(what the card says of each curation the plan runs, the plan document with the caps it is approved
     with)``. ``binding()`` is the session's model as the curation reads with it (``mcp_model_relay.Binding``),
     or raises with the reason it cannot run; ``key_of(args, binding)`` the estimate's cache key;
-    ``ceiling_usd`` the most one curation may spend whatever the budget (said with a cap that is the budget's).
-    A curation whose estimate is not back after ``wait_s`` (state PENDING) has the budget's cap and its
-    ``estimate_key``, by which :func:`follow_late` adds the estimate to the card later."""
+    ``ceiling_usd`` the most one curation may spend whatever the budget (said with a cap that is the budget's);
+    ``user`` what the user said and did about the cap. A curation whose estimate is not back after ``wait_s``
+    (state PENDING) has the budget's cap and its ``estimate_key``, by which :func:`follow_late` adds the
+    estimate to the card later.
+
+    ``cap_source`` says where a cap comes from: "user", "estimate", "budget" (no estimate), or "plan" when
+    there is nothing but the planner's own number to hold the curation to."""
     steps = _curation_steps(doc_yaml, tool)
     if not steps:
         return [], doc_yaml
@@ -300,7 +300,7 @@ def plan_costs(doc_yaml: str, *, tool: str, question: str, binding: Callable[[],
     if not b.metered:
         return [{"step": n, "id": s.id, "state": "FREE", "model": b.model, "metered": False}
                 for n, s in steps], doc_yaml
-    budget = _positive(b.cap) if b.cap is not None else None
+    budget = positive(b.cap) if b.cap is not None else None
     jobs = []
     for n, s in steps:
         args = retigene.estimate_arguments(s.settings, question)
@@ -311,23 +311,33 @@ def plan_costs(doc_yaml: str, *, tool: str, question: str, binding: Callable[[],
     if estimator is not None and on_wait is not None and not all(estimator.ready(k) for *_, k in jobs):
         on_wait()
     entries: list[dict] = []
-    caps: dict[str, dict] = {}
+    caps: "dict[str, float | None]" = {}               # the caps the approved plan carries
+    said: dict[str, float] = {}                        # and the ones its text says
     for n, s, args, key in jobs:
         summary = (estimator.result(args, key, wait_s=wait_s, should_stop=should_stop) if estimator is not None
                    else {"state": "ERROR", "error": "this session cannot run the estimate"})
         entry: dict[str, Any] = {"step": n, "id": s.id, "model": b.model, "metered": True,
                                  "budget_usd": None if b.cap is None else round(float(b.cap), 2), **summary}
-        stated = _positive(s.settings.get("max_cost_usd"))
+        mine = user.of(s) if user is not None else None
+        if mine is not None:
+            entry["user_cap_usd"] = mine              # carried to the next version of the plan (UserCaps)
         if summary.get("state") == "REUSED":
             entries.append(entry)
             continue
-        if stated is not None:
-            cap, source = (min(stated, budget) if budget is not None else stated), "plan"
+        stated = positive(s.settings.get(SETTING))
+        if mine is not None:
+            cap, source = (min(mine, budget) if budget is not None else mine), "user"
+            caps[s.id] = mine
         elif summary.get("state") == "ESTIMATE":
             cap, source = retigene.approved_cap(summary["cost_usd"][1], budget), "estimate"
-            caps[s.id] = {"max_cost_usd": cap}
-        else:
+            caps[s.id] = cap
+        elif budget is not None or stated is None:
             cap, source = budget, "budget"
+            caps[s.id] = None                          # the run applies the budget's cap itself
+        else:
+            cap, source = stated, "plan"
+        if cap is not None:
+            said[s.id] = mine if mine is not None else cap
         entry.update(cap_usd=None if cap is None else round(cap, 2), cap_source=source)
         if ceiling_usd is not None:
             entry["ceiling_usd"] = round(float(ceiling_usd), 2)
@@ -336,21 +346,35 @@ def plan_costs(doc_yaml: str, *, tool: str, question: str, binding: Callable[[],
         if summary.get("state") == "ESTIMATE" and cap is not None:
             entry["starts"] = summary["cost_usd"][1] <= cap + 1e-9
         entries.append(entry)
-    if caps:
-        try:
-            doc_yaml = with_settings(doc_yaml, caps)
-        except PlanError:
-            for entry in entries:
-                if entry.get("cap_source") == "estimate":
-                    entry["cap_source"] = "budget"
-                    entry["cap_usd"] = budget
-    return entries, doc_yaml
+    return entries, _with_caps(doc_yaml, caps, said, user.costs if user is not None else ())
+
+
+def _with_caps(doc_yaml: str, caps: "dict[str, float | None]", said: "dict[str, float]",
+               shown: "Iterable[Mapping[str, Any]]") -> str:
+    """The plan document with ``caps`` as its steps' ``max_cost_usd`` (None: the step has none) and the cap
+    each step's text states set to ``said``. ``shown``: the earlier card's costs, whose cap a step without
+    the setting states. ``doc_yaml`` itself when that changes nothing."""
+    earlier = {str(e.get("id") or ""): e.get("cap_usd") for e in shown if isinstance(e, Mapping)}
+    settings: dict[str, dict] = {}
+    texts: dict[str, str] = {}
+    for s in parse_plan_yaml(doc_yaml).steps:
+        was = s.settings.get(SETTING)
+        if s.id in caps and (was != caps[s.id] if caps[s.id] is not None else SETTING in s.settings):
+            settings[s.id] = {SETTING: caps[s.id]}
+        if s.id in said:
+            old = was if was is not None else earlier.get(s.id)
+            text = restate(s.text, said[s.id],
+                           was=old if isinstance(old, (int, float)) and not isinstance(old, bool) else None)
+            if text != s.text:
+                texts[s.id] = text
+    return with_settings(doc_yaml, settings, texts=texts) if settings or texts else doc_yaml
 
 
 def late_entry(entry: dict, summary: dict) -> "dict | None":
-    """The card's line for a curation whose estimate came back after its plan was shown: the estimate added
-    and the cap the card showed kept, since the plan being approved does not change under the user (its
-    ``max_cost_usd`` setting can still be lowered). None when the line did not wait for it."""
+    """The card's line for a curation whose estimate came back after its plan was shown: the estimate added,
+    and the cap set from it by the same rule as on a card that had it in time. That is never more than the
+    card showed, which was all that is left of the budget; a cap the user set stays. None when the line did
+    not wait for it."""
     if entry.get("state") != "PENDING" or summary.get("state") not in ("ESTIMATE", "REUSED", "ERROR"):
         return None
     out = {**{k: v for k, v in entry.items() if k not in ("state", "error", "estimate_key", "starts")},
@@ -358,21 +382,31 @@ def late_entry(entry: dict, summary: dict) -> "dict | None":
     if summary["state"] == "REUSED":
         out.pop("cap_usd", None)
         out.pop("cap_source", None)
-    elif summary["state"] == "ESTIMATE" and out.get("cap_usd") is not None:
+    elif summary["state"] == "ESTIMATE":
+        if out.get("cap_source") != "user":
+            out["cap_usd"] = retigene.approved_cap(summary["cost_usd"][1], positive(out.get("cap_usd")))
+            out["cap_source"] = "estimate"
         out["starts"] = summary["cost_usd"][1] <= out["cap_usd"] + 1e-9
     return out
 
 
-def fill_prompt(prompt: dict, key: str, summary: dict) -> "dict | None":
-    """A saved plan's card with the late estimate of ``key`` in the lines that waited for it, or None when
-    none did (the card was answered, or replaced by a plan that does not wait for it)."""
+def fill_card(prompt: dict, doc_yaml: str, key: str, summary: dict) -> "tuple[dict, str] | None":
+    """``(card, plan document)`` of a saved plan with the late estimate of ``key`` in the lines that waited for
+    it and the cap it sets in their steps, or None when no line did (the card was answered, or replaced by a
+    plan that does not wait for it)."""
     changed, costs = False, []
+    caps: "dict[str, float | None]" = {}
     for entry in prompt.get("model_costs") or []:
         late = (late_entry(entry, summary)
                 if isinstance(entry, dict) and entry.get("estimate_key") == key else None)
         changed = changed or late is not None
         costs.append(late if late is not None else entry)
-    return {**prompt, "model_costs": costs} if changed else None
+        if late is not None and late.get("cap_source") == "estimate":
+            caps[str(late.get("id") or "")] = late["cap_usd"]
+    if not changed:
+        return None
+    said = {sid: cap for sid, cap in caps.items() if cap is not None}
+    return {**prompt, "model_costs": costs}, _with_caps(doc_yaml, caps, said, prompt["model_costs"])
 
 
 def follow_late(entries: "list[dict]", estimator: Estimator, fill: Callable[[str, dict], None]) -> int:

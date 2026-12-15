@@ -55,6 +55,9 @@ store.bioagent_runowner_v1 = JSON.stringify({ connId: "conn-1", sid: "legacy" })
 out.legacy = api.loadRunOwners("conn-1");
 a.running = false; b.planPending = false;
 api.saveRunOwners();
+out.ended = api.loadRunOwners("conn-1");             // A and B ended here; "legacy" is not this tab's
+api.chatOf("legacy").owned = true;
+api.saveRunOwners();
 out.cleared = store.bioagent_runowner_v1 === undefined;
 out.unseen = api.seenStream("s1");
 api.rememberStream("s1");
@@ -85,9 +88,11 @@ def test_a_new_chat_starts_with_an_empty_dialog():
 
 def test_the_chats_with_a_run_in_flight_survive_a_reload():
     out = _run()
-    assert out["owners"] == {"connId": "conn-1", "sids": ["A", "B"]}           # running, or waiting on a plan
+    owners = out["owners"]["conns"]
+    assert list(owners) == ["conn-1"] and owners["conn-1"]["sids"] == ["A", "B"]   # running, or waiting on a plan
     assert out["loaded"] == ["A", "B"] and out["otherConn"] == []
     assert out["legacy"] == ["legacy"]                                          # an older page's {sid}
+    assert out["ended"] == ["legacy"]
     assert out["cleared"] is True                                               # nothing in flight: no record
 
 
@@ -100,3 +105,88 @@ def test_typed_server_paths_belong_to_their_chat():
     out = _run()
     assert out["bBoundTyped"] == []
     assert out["aBoundTyped"] == ["/server/a"]
+
+
+# Two tabs of one browser share the record. The tab with nothing running used to write the whole record
+# from its own chats, which cleared the other tab's run: that tab's reload then dropped its run's replay
+# (chatForEvent) and with it the run's reply.
+TWO_TABS = r"""
+const vm = require("vm");
+const src = require("fs").readFileSync(0, "utf8");
+const store = {};
+const localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; } };
+const tab = (ids) => vm.runInNewContext(src + "\n;({ chats, chatOf, saveRunOwners, loadRunOwners })", {
+  localStorage, state: { activeId: ids[0], connectionId: "conn-1", sessions: ids.map((id) => ({ id, title: id })) },
+  RUNOWNER_KEY: "bioagent_runowner_v1", STREAMS_KEY: "aiscientist_streams_v1", COMPOSER_KEY: "aiscientist_composer_v1" });
+const owners = () => (tab(["Z"]).loadRunOwners("conn-1"));
+const out = {};
+const a = tab(["X", "Y"]), b = tab(["Y", "X"]);
+const x = a.chatOf("X"); x.owned = true; x.running = true; a.saveRunOwners();
+b.chatOf("X");                                  // B shows the chat too, but does not handle its run
+b.saveRunOwners();                              // B has nothing running
+out.afterIdleTab = owners();
+const y = b.chatOf("Y"); y.owned = true; y.running = true; b.saveRunOwners();
+out.both = owners();
+const a2 = tab(["X", "Y"]);                     // A reloads: its run is adopted again
+out.reloaded = a2.loadRunOwners("conn-1");
+for (const sid of out.reloaded) a2.chatOf(sid).owned = true;
+a2.chatOf("X").running = true; a2.chatOf("Y").running = true;
+a2.saveRunOwners();
+a2.chatOf("X").running = false; a2.saveRunOwners();   // X's run ended in A
+out.afterX = owners();
+b.chatOf("W").owned = true; b.chatOf("W").running = true; b.saveRunOwners();
+b.chats.delete("W"); b.saveRunOwners(["W"]);    // W deleted in B, as deleteSession does
+out.afterDelete = owners();
+y.running = false; a2.chatOf("Y").running = false; b.saveRunOwners(); a2.saveRunOwners();
+out.cleared = store.bioagent_runowner_v1 === undefined;
+// another connection's record: kept while fresh, dropped once no tab has written it for two days
+store.bioagent_runowner_v1 = JSON.stringify({ conns: { old: { sids: ["Q"], at: 0 }, fresh: { sids: ["R"], at: Date.now() } } });
+x.running = true; a.saveRunOwners();
+out.conns = Object.keys(JSON.parse(store.bioagent_runowner_v1).conns).sort();
+console.log(JSON.stringify(out));
+"""
+
+
+def test_two_tabs_keep_each_other_s_runs():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    source = APP_JS.read_text(encoding="utf-8")
+    block = source[source.index("const chats = new Map();"):source.index("function toast(")]
+    done = subprocess.run([node, "-e", TWO_TABS], input=block, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout)
+    assert out["afterIdleTab"] == ["X"]             # the idle tab left A's run alone
+    assert sorted(out["both"]) == ["X", "Y"]
+    assert sorted(out["reloaded"]) == ["X", "Y"]    # A's reload adopts its run (and B's: the server keeps one copy)
+    assert out["afterX"] == ["Y"]                   # A took out only the run it saw end
+    assert out["afterDelete"] == ["Y"]
+    assert out["cleared"] is True
+    assert out["conns"] == ["conn-1", "fresh"]
+
+
+# A run another tab handles ended a turn in a chat this tab already read: the gateway saved the reply,
+# so that chat is read again from the server when it is next opened (the one on screen adopts its run).
+REREAD = r"""
+const vm = require("vm");
+const src = require("fs").readFileSync(0, "utf8");
+const state = { activeId: "1", sessions: [{ id: "1", cid: 1, loaded: true }, { id: "2", cid: 2, loaded: true },
+                                          { id: "local", loaded: true }] };
+const api = vm.runInNewContext(src + "\n;({ rereadChatLater, RUN_ENDS })", { state });
+api.rereadChatLater("2"); api.rereadChatLater("1"); api.rereadChatLater("local"); api.rereadChatLater(undefined);
+console.log(JSON.stringify({ loaded: state.sessions.map((s) => s.loaded), ends: [...api.RUN_ENDS].sort() }));
+"""
+
+
+def test_a_chat_whose_run_another_tab_handled_is_read_again():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    source = APP_JS.read_text(encoding="utf-8")
+    block = source[source.index("const RUN_ENDS"):source.index("function handleWsMessage(")]
+    done = subprocess.run([node, "-e", REREAD], input=block, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout)
+    assert out["loaded"] == [True, False, True]     # on screen: kept; another chat: read again; a local chat: kept
+    assert out["ends"] == ["artifacts", "chat_done", "chat_error", "chat_stopped"]

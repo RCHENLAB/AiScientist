@@ -4,7 +4,7 @@ const SESSIONS_KEY = "bioagent_sessions_v1";
 const UI_KEY = "bioagent_ui_v1";
 const CONN_KEY = "bioagent_connection_v1";  // last live connection id — survives a reload so we can re-subscribe
 const LASTCONN_KEY = "bioagent_lastconn_v1"; // summary of the last ready session — powers the "reattach" hint after a gateway restart
-const RUNOWNER_KEY = "bioagent_runowner_v1"; // {connId, sids}: the chats whose run is in flight — survives a reload so results never leak to the active chat
+const RUNOWNER_KEY = "bioagent_runowner_v1"; // {conns: {<connId>: {sids, at}}}: the chats whose run is in flight, shared by the tabs — survives a reload so results never leak to the active chat
 const LASTRUN_KEY = "bioagent_lastrun_v1";   // last COMPLETED run_id — survives a refresh so we can still recognise this conn's own run
 const STREAMS_KEY = "aiscientist_streams_v1"; // stream ids of answers this browser already saved — a reconnect replay of one is dropped
 const PLANDRAFT_KEY = "aiscientist_plandraft_v1"; // {<chat id>: {run, base, text, open}}: each plan editor's unapplied text — survives a reload while that plan is still waiting
@@ -56,7 +56,8 @@ const $ = (id) => document.getElementById(id);
 // at once — the server runs one run per chat, up to its per-session limit.
 //
 // `owned` = this window launched (or, after a reload, re-adopted) the chat's run. Only the owning
-// window handles that run's events, so two windows open on one account never both save the answer.
+// window handles that run's events, so two windows open on one account never both draw the run. Its
+// answer reaches the chat with no window at all: the gateway saves it when the run ends.
 const chats = new Map();   // session id -> chat record
 
 function newChatRecord(sid) {
@@ -199,20 +200,49 @@ function pruneComposers(sessions) {
   writeComposers(all);
 }
 
-// The chats whose run is in flight, kept across a reload so their replayed results land in them.
-function saveRunOwners() {
-  const sids = [...chats.values()].filter((c) => c.owned && (c.running || c.planPending)).map((c) => c.sid);
+// The chats whose run is in flight, kept across a reload so their replayed results land in them:
+// {conns: {<connection id>: {sids, at}}}. Every tab of this browser writes the same record, so each
+// one changes only the chats whose run it handles — it adds the ones running or waiting on a plan and
+// takes out the ones it saw end — and keeps every other chat as it found it. Writing the whole record
+// from one tab's chats let a tab with nothing running clear another tab's runs, and that tab's reload
+// then dropped its run's replay, reply and all. A record of another connection that no tab has
+// written for RUNOWNER_TTL_MS is dropped (its runs ended with that connection).
+const RUNOWNER_TTL_MS = 2 * 24 * 3600 * 1000;
+function readRunOwners() {
   try {
-    if (sids.length && state.connectionId) localStorage.setItem(RUNOWNER_KEY, JSON.stringify({ connId: state.connectionId, sids }));
+    const ro = JSON.parse(localStorage.getItem(RUNOWNER_KEY) || "null");
+    if (ro && ro.conns && typeof ro.conns === "object") return ro.conns;
+    if (ro && typeof ro.connId === "string") {   // an older page's {connId, sids}, or {connId, sid}
+      const sids = Array.isArray(ro.sids) ? ro.sids : ro.sid ? [ro.sid] : [];
+      return { [ro.connId]: { sids: sids.map(String), at: Date.now() } };
+    }
+  } catch { /* unreadable: start a new record */ }
+  return {};
+}
+// gone: chats deleted in this tab, whose runs ended with them.
+function saveRunOwners(gone = []) {
+  try {
+    const conns = readRunOwners();
+    const id = state.connectionId, now = Date.now();
+    if (id) {
+      const sids = new Set(((conns[id] && conns[id].sids) || []).map(String));
+      for (const sid of gone) sids.delete(String(sid));
+      for (const c of chats.values()) {
+        if (!c.owned) continue;
+        if (c.running || c.planPending) sids.add(c.sid); else sids.delete(c.sid);
+      }
+      if (sids.size) conns[id] = { sids: [...sids], at: now }; else delete conns[id];
+    }
+    for (const [k, e] of Object.entries(conns)) {
+      if (k !== id && !(e && Array.isArray(e.sids) && now - (Number(e.at) || 0) < RUNOWNER_TTL_MS)) delete conns[k];
+    }
+    if (Object.keys(conns).length) localStorage.setItem(RUNOWNER_KEY, JSON.stringify({ conns }));
     else localStorage.removeItem(RUNOWNER_KEY);
   } catch { /* private mode: a reload then loses only the live bubble */ }
 }
 function loadRunOwners(connId) {
-  try {
-    const ro = JSON.parse(localStorage.getItem(RUNOWNER_KEY) || "null");
-    if (!ro || ro.connId !== connId) return [];
-    return Array.isArray(ro.sids) ? ro.sids.map(String) : ro.sid ? [String(ro.sid)] : [];   // older pages stored one {sid}
-  } catch { return []; }
+  const e = readRunOwners()[connId];
+  return e && Array.isArray(e.sids) ? e.sids.map(String) : [];
 }
 
 // Stream ids of the answers this browser saved. A quick-chat answer has no run_id, so without them
@@ -646,7 +676,8 @@ function msgFromServer(m) {
 
 // The payload to persist a message server-side (artifacts: text empty, blobs by URL in meta).
 function serverMsgPayload(msg) {
-  // stream_id: the server keeps one copy of an answer that several windows save (see add_message).
+  // stream_id: the server keeps one copy of an answer that the gateway (when the run ends) and every
+  // window that showed it all save (see auth_routes._append_message); a save after the first returns it.
   if (msg.kind === "plan") return { role: msg.role || "assistant", content: msg.content || "", kind: "plan", meta: { plan: msg.plan || null } };
   if (msg.kind === "artifacts") {
     return { role: msg.role || "assistant", content: "", kind: "artifacts",
@@ -885,7 +916,7 @@ async function deleteSession(id) {
   state.sessions = state.sessions.filter((s) => s.id !== id);
   chats.delete(String(id));
   forgetComposer(id);
-  saveRunOwners();
+  saveRunOwners([id]);
   if (state.activeId === id) {
     if (state.sessions.length) { state.activeId = state.sessions[0].id; showDialog(); await ensureMessages(activeSession()); }
     else { await newSession(); return; }
@@ -3778,10 +3809,20 @@ function chatForEvent(msg) {
   return !live.length && owned.length === 1 ? owned[0] : null;
 }
 
+// A run that another window handles ended a turn in one of this window's chats: the gateway saved
+// that turn's reply and files to the chat (gateway/run_history.py), so a chat this window already read
+// is read again when it is next opened. The chat on screen is left as it is: it adopts its own run.
+const RUN_ENDS = new Set(["chat_done", "chat_stopped", "chat_error", "artifacts"]);
+function rereadChatLater(conversationId) {
+  const s = conversationId != null ? state.sessions.find((x) => String(x.id) === String(conversationId)) : null;
+  if (s && s.cid && s.loaded && s.id !== state.activeId) s.loaded = false;
+}
+
 function handleWsMessage(msg) {
   if (RUN_SCOPED.has(msg.type)) {
     const c = chatForEvent(msg);
     if (c) handleRunEvent(c, msg);
+    else if (RUN_ENDS.has(msg.type)) rereadChatLater(msg.conversation_id);
     return;
   }
   switch (msg.type) {
@@ -5506,10 +5547,12 @@ function modelCostLine(e) {
     return `${step} reuses your earlier curation \`${estimateCell(e.curation_id || "")}\` (same terms, model and `
       + "corpus): no model calls, no cost.";
   }
-  // Only a cap the plan states or the estimate set is a setting of the step; the budget's is not.
-  const where = e.cap_source === "plan" || e.cap_source === "estimate"
+  // A cap the user or the estimate set is a setting of the step; the budget's is not.
+  const where = ["user", "plan", "estimate"].includes(e.cap_source)
     ? `\`max_cost_usd\` of step ${estimateCell(e.step)}, which you can change; ` : "";
-  const capWhy = e.cap_source === "plan" ? "the plan's own"
+  const own = e.cap_source === "user" && e.user_cap_usd > e.cap_usd
+    ? `what is left of your budget, below the ${modelCostUsd(e.user_cap_usd)} you set` : "the cap you set";
+  const capWhy = e.cap_source === "user" ? own : e.cap_source === "plan" ? "the plan's own"
     : e.cap_source === "estimate" ? "the estimate's upper end with half again as headroom, never past what is left of your budget"
     : "what is left of your budget" + (Number.isFinite(e.ceiling_usd) ? `, at most ${modelCostUsd(e.ceiling_usd)} a curation` : "");
   const cap = Number.isFinite(e.cap_usd) ? modelCostUsd(e.cap_usd) : "";
@@ -5519,7 +5562,8 @@ function modelCostLine(e) {
                    e.minutes ? `~${modelCostRange(e.minutes)} min` : ""].filter(Boolean).join(", ");
     return `${step} runs the RetiGene curation on your API key (${model}): about **${modelCostRange(e.cost_usd, "$")}**`
       + (facts ? ` (${facts})` : "") + "."
-      + (e.late ? " The estimate came back after the plan was shown, so the cap is the one the plan was shown with." : "")
+      + (e.late ? " The estimate came back after the plan was shown"
+        + (e.cap_source === "estimate" ? "; the cap is now set from it." : ".") : "")
       + (cap ? ` Running this plan approves up to **${cap}** (${where}${capWhy}): the curation does not start if `
         + "its estimate is above it, and stops when its spending reaches it." : "")
       + (e.starts === false ? ` ⚠️ Its estimate, up to ${modelCostUsd((e.cost_usd || [])[1])}, is above that cap, so it `
@@ -5528,8 +5572,8 @@ function modelCostLine(e) {
   }
   if (e.state === "PENDING") {
     return `${step} runs the RetiGene curation on your API key (${model}). **Estimate not finished:** `
-      + `${estimateCell(e.error || "it is still in the HPC3 queue")}. It is added here when it comes back; running the `
-      + "plan does not wait for it."
+      + `${estimateCell(e.error || "it is still in the HPC3 queue")}. It is added here when it comes back`
+      + (e.cap_source === "user" ? "" : ", and the cap is then set from it") + "; running the plan does not wait for it."
       + (cap ? ` Running this plan approves up to **${cap}** (${capWhy}): the curation does not start if its own `
         + "estimate is above it, and stops when its spending reaches it." : "");
   }
@@ -5554,13 +5598,21 @@ function planModelCostNotesHtml(costs) {
     + `${planIcon("payments")}<span>${planNoteMd(modelCostShort(e || {}))}</span></div>`).join("");
 }
 
-// A curation's estimate that came back after its plan was shown (#179). Its lines are replaced where
-// they are, on the chat's entry and in the side panel, so a setting being edited on the card is kept.
+// A curation's estimate that came back after its plan was shown (#179), with the plan it leaves: the cap
+// set from it is in the step's settings and text. The same plan, so a change being made on the card is
+// kept: the lines are replaced where they are, and the side panel is drawn again only when nobody types in it.
 function updatePlanModelCosts(c, msg) {
   if (!c || !c.plan || c.plan.kind !== "plan" || !c.planPending) return;
   if (msg.run_id && c.plan.run && String(msg.run_id) !== String(c.plan.run)) return;
   const costs = msg.model_costs || [];
-  c.plan = { ...c.plan, modelCosts: costs };
+  const seen = () => JSON.stringify([c.plan.agenda || [], (c.plan.doc && c.plan.doc.yaml) || ""]);
+  const opened = c.planShown === seen();
+  c.plan = { ...c.plan, modelCosts: costs, ...(msg.plan ? { doc: msg.plan, agenda: msg.agenda || c.plan.agenda } : {}) };
+  if (msg.plan) {
+    c.planDraftBase = msg.plan.yaml || "";
+    if (opened) c.planShown = seen();     // this version has opened the side panel already
+    savePlanDraft(c);
+  }
   saveRunOwners();
   if (!chatVisible(c)) return;
   const entry = state.planCardEl && state.planCardEl.isConnected ? state.planCardEl : null;
@@ -5569,7 +5621,12 @@ function updatePlanModelCosts(c, msg) {
     notes[0].insertAdjacentHTML("beforebegin", planModelCostNotesHtml(costs));
     notes.forEach((n) => n.remove());
   }
+  const sub = msg.plan && entry ? entry.querySelector(".plan-sub") : null;
+  if (sub) sub.textContent = planSub(c.plan.agenda || [], msg.plan.steps || []).sub;
   const panel = $("planPanel");
+  const at = document.activeElement;
+  const typing = !!c.planInlineFinish || !!(panel && at && /^(INPUT|TEXTAREA)$/.test(at.tagName) && panel.contains(at));
+  if (msg.plan && !typing) { renderPlanPanel(); return; }
   const block = panel && panel.querySelector(".plan-model-cost");
   if (block) block.outerHTML = planModelCostHtml(costs);
 }

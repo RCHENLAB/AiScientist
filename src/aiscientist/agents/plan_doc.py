@@ -1112,12 +1112,14 @@ def apply_ops(doc: PlanDoc, ops: "Iterable[Mapping[str, Any]]") -> PlanDoc:
 
 # --- pinning ---------------------------------------------------------------------------------------
 
-def with_settings(text: str, settings: "Mapping[str, Mapping[str, Any]]") -> str:
+def with_settings(text: str, settings: "Mapping[str, Mapping[str, Any]]", *,
+                  texts: "Mapping[str, str] | None" = None) -> str:
     """The plan document ``text`` with ``{step id: {setting: value}}`` set on those steps, as a setting the
-    researcher approves with the plan and sees on its card (a curation's cost cap, issue 179). The fields
-    AiScientist fills in (``request``, ``runs_on``) are kept; a step id the plan does not hold changes
-    nothing. Raises :class:`PlanError` for a document that does not parse."""
-    if not settings:
+    researcher approves with the plan and sees on its card (a curation's cost cap, issue 179); a value of
+    None takes the setting off the step. ``texts`` gives steps a new text by id. The fields AiScientist fills
+    in (``request``, ``runs_on``) are kept; a step id the plan does not hold changes nothing. Raises
+    :class:`PlanError` for a document that does not parse."""
+    if not settings and not texts:
         return text
     doc = parse_plan_yaml(text)
     data = _load(text)
@@ -1126,8 +1128,10 @@ def with_settings(text: str, settings: "Mapping[str, Mapping[str, Any]]") -> str
     for i, step in enumerate(doc.steps):
         runs_on = str(raw[i].get("runs_on") or "") if i < len(raw) else ""
         extra = settings.get(step.id)
-        steps.append(replace(step, runs_on=runs_on or step.runs_on,
-                             settings={**step.settings, **dict(extra)} if extra else step.settings))
+        merged = {k: v for k, v in {**step.settings, **dict(extra or {})}.items()
+                  if v is not None or k not in (extra or {})}
+        steps.append(replace(step, runs_on=runs_on or step.runs_on, settings=merged,
+                             text=(texts or {}).get(step.id, step.text)))
     return dump_plan_yaml(PlanDoc(request=_flat(str(data.get("request") or "")), steps=tuple(steps)))
 
 
