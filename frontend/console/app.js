@@ -1691,18 +1691,27 @@ function sessionTitle(prompt) {
   return `${base} · ${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`;
 }
 
-function pushMessage(msg) {
+// ``save: false`` shows the message and keeps it on this device only, until keepUserMessage saves it
+// to the chat on the server (or dropUserMessage takes it back). Returns whether it titled the chat.
+function pushMessage(msg, { save = true } = {}) {
   const s = activeSession();
-  if (!s) return;
+  if (!s) return false;
   s.messages.push(msg);
+  let titled = false;
   if (msg.role === "user" && (s.title === "New chat" || !s.title)) {
     s.title = sessionTitle(msg.content);
     $("chatTitle").textContent = s.title;
     renderSessionList();
-    if (authed() && s.cid) api("PATCH", `/api/conversations/${s.cid}`, { title: s.title, title_source: "prompt" }).catch(() => {});
+    titled = true;
+    if (save) saveTitle(s);
   }
-  syncMessage(s, msg);
+  if (save) syncMessage(s, msg);
   persistSessions();
+  return titled;
+}
+
+function saveTitle(s) {
+  if (authed() && s.cid) api("PATCH", `/api/conversations/${s.cid}`, { title: s.title, title_source: "prompt" }).catch(() => {});
 }
 
 // Push to a SPECIFIC session by id (the run owner), not whatever is active now —
@@ -1717,15 +1726,45 @@ function pushToSession(sessionId, msg) {
   persistSessions();
 }
 
-function appendUserMessage(text, images) {
+// Returns what keepUserMessage / dropUserMessage need for a message shown with ``save: false``.
+function appendUserMessage(text, images, { save = true } = {}) {
   const stream = $("chatStream");
   const hint = stream.querySelector(".empty-hint");
   if (hint) hint.remove();
   const msg = { role: "user", content: text, ...(images && images.length ? { images } : {}) };
-  pushMessage(msg);
-  stream.appendChild(messageEl(msg));
+  const session = activeSession();
+  const title = session ? session.title : "";
+  const titled = pushMessage(msg, { save });
+  const el = messageEl(msg);
+  stream.appendChild(el);
   state.stickBottom = true;   // the user just sent — snap to their message and follow the reply
   stream.scrollTop = stream.scrollHeight;
+  return { session, msg, el, titled, title };
+}
+
+// A question goes into the chat on the server only once the server has taken it: one it refuses (a
+// run already going in this chat, the budget, a lost session) is taken back out, so sending it again
+// does not put it in the chat twice.
+function keepUserMessage(sent) {
+  if (!sent || !sent.session) return;
+  if (sent.titled) saveTitle(sent.session);
+  syncMessage(sent.session, sent.msg);
+}
+
+function dropUserMessage(sent) {
+  if (!sent) return;
+  const s = sent.session;
+  if (s) {
+    const i = s.messages.lastIndexOf(sent.msg);
+    if (i >= 0) s.messages.splice(i, 1);
+    if (sent.titled && s.title === sessionTitle(sent.msg.content)) {
+      s.title = sent.title || "New chat";
+      if (s.id === state.activeId) $("chatTitle").textContent = s.title;
+      renderSessionList();
+    }
+    persistSessions();
+  }
+  if (sent.el && sent.el.isConnected) sent.el.remove();
 }
 
 // Each chat's run stream lives in its record. Its live bubble is painted into the DOM only while
@@ -4882,7 +4921,7 @@ async function sendChat(e) {
       return;
     }
   }
-  appendUserMessage(text, images);
+  const sent = appendUserMessage(text, images, { save: false });
   clearComposerImages(c);
   // This chat owns its run, so its streamed report and artifacts land here even if the user
   // switches chats while it runs (pipelines take minutes). Persisted too (saveRunOwners), so a
@@ -4910,8 +4949,10 @@ async function sendChat(e) {
   // DAG is the default execution model now (dependency-graph + Coordinator; no UI toggle). The
   // classic linear order is still reachable server-side via AISCIENTIST_PLANNER=linear.
   const planner = "dag";
-  // A refused send leaves the chat idle and gives the text back, so it can be sent again.
+  // A refused send leaves the chat idle, takes the question back out of the chat and gives its text
+  // back, so it can be sent again.
   const giveBack = () => {
+    dropUserMessage(sent);
     // A refused send gives the images back too, so it can be sent again.
     if (images.length && !(c.images || []).length) c.images = images.map((i) => ({ key: rid(), ...i }));
     if (images.length && chatVisible(c)) renderImageChips();
@@ -4944,7 +4985,7 @@ async function sendChat(e) {
         // do, and drop the dead connection so the connect button comes back.
         toast("The server restarted and this session ended — reconnect to HPC3 to continue (your GPU job may still be running and will reattach).");
         state.connectionId = null;
-        setChatRunning(c, false);
+        giveBack();
         try { showReattachHint(); } catch { /* banner is best-effort */ }
         try { renderConnectState && renderConnectState(); } catch { /* optional */ }
         return;
@@ -4952,7 +4993,9 @@ async function sendChat(e) {
       giveBack();
       // A refusal raised as an HTTP error (more datasets than a run takes) says why in `detail`.
       toast(d.error || (typeof d.detail === "string" && d.detail) || "Run failed");
+      return;
     }
+    keepUserMessage(sent);
   } catch (err) {
     giveBack();
     toast(isUnreachable(err) ? "Can't reach the local server." : "Run failed: " + err.message);

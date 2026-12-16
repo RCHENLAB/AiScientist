@@ -97,3 +97,13 @@ def test_parse_dag_dedupes_ids_and_caps():
     assert plan is not None
     ids = [n.id for n in plan.nodes]
     assert len(ids) == 5 and len(set(ids)) == 5     # capped + unique
+
+
+def test_a_task_brief_says_earlier_tasks_ran_only_when_it_depends_on_them():
+    """A task with no dependency can start first, beside the others: its brief must not tell the
+    Scientist that earlier tasks already ran and their outputs exist."""
+    from aiscientist.agents.research_lab.plan_parse import _node_step_text
+    first = _node_step_text(TaskNode("search", "Search the corpus"))
+    after = _node_step_text(TaskNode("read", "Read the passages", depends_on=("search",), consumes=("hits.json",)))
+    assert "already ran" not in first and "Do ONLY this task" in first
+    assert "the tasks it depends on already ran" in after and "hits.json" in after

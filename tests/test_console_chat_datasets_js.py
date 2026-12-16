@@ -134,6 +134,7 @@ const api = async (method, url, body) => {
 const revised = [], posted = [];
 const revisePlanInWords = (c, text) => revised.push(text);
 const updateComposerButton = () => {}, appendUserMessage = () => {}, injectPrompt = () => {};
+const keepUserMessage = () => {}, dropUserMessage = () => {};
 const setChatRunning = (c, on) => { c.running = on; };
 const isUnreachable = () => false, userTz = () => "UTC", FIXED_RUN_OPTIONS = {};
 const activeSession = () => state.sessions.find(s => s.id === state.activeId);

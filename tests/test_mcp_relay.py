@@ -219,3 +219,26 @@ with urllib.request.urlopen(req, timeout=10) as result:
     assert json.loads(result.stdout) == {"hpo": ["HP:0000662"]}
     assert relays[0].stats.calls == 1 and not relays[0]._thread.is_alive()
     assert not (Path(bound.relay_directory) / "token").exists()
+
+
+def test_each_prompt_is_answered_in_the_context_the_relay_was_started_in(tmp_path):
+    """The relay's threads carry the caller's context (the gateway books each call to the caller's run
+    and step from it); one call's changes stay in that call."""
+    import contextvars
+    caller = contextvars.ContextVar("caller", default=None)
+    seen = []
+
+    def provider(req):
+        seen.append(caller.get())
+        caller.set("changed inside a call")
+        return {"content": "ok"}, {"prompt_tokens": 1, "completion_tokens": 1}
+
+    def run():
+        caller.set("runA / Step 2")
+        with serving(tmp_path, provider) as (server, _relay):
+            for _ in range(2):
+                with request(server, body()) as response:
+                    json.load(response)
+
+    contextvars.copy_context().run(run)
+    assert seen == ["runA / Step 2"] * 2

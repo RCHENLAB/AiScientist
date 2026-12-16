@@ -278,3 +278,98 @@ def test_the_page_and_the_gateway_save_the_same_message():
     page_answer, page_files = json.loads(done.stdout)
     assert page_answer == answer and page_files == files
     assert meta["ms"] == 2000
+
+
+# --- each step's record and the run's cost --------------------------------------------------------
+
+PROVENANCE = {"type": "step_provenance", "id": 1, "step": "Run QC on the retina sample", "status": "used",
+              "planned_tools": [{"tool": "run_cellqc", "provider": "mcp", "server": "cellqc", "version": "0.0.7"}],
+              "planned_skills": [{"name": "cellqc", "version": "0.2.20"}],
+              "tools": [{"tool": "run_cellqc", "provider": "mcp", "server": "cellqc", "version": "0.0.7", "ok": True},
+                        {"tool": "run_code", "provider": "local", "server": "local", "version": "", "ok": False}],
+              "skills": [{"name": "cellqc", "version": "0.2.21", "status": "used"}],
+              "provider_changes": [{"tool": "run_cellqc", "from": "local", "to": "mcp"}]}
+USAGE = {"type": "run_usage",
+         "estimate": {"rates_configured": True, "currency": "USD",
+                      "total": {"seconds": [1800, 5400], "cpu_hours": [0.125, 2.5], "gpu_hours": [0, 0],
+                                "cost": [0.125, 1234.56], "rough": True}},
+         "actual": {"seconds": 2730, "cpu_hours": 1.25, "gpu_hours": 0, "cost": 0.135, "rough": True, "calls": 3}}
+
+
+def test_each_step_s_record_and_the_run_s_cost_reach_its_chat_with_no_window(ctx):
+    """The page saves a step's record of its tools and skills, and the run's resources and cost, as
+    chat messages of their own; with no window they were lost. The gateway saves them, once."""
+    client = ctx["client"]
+    cid = _chat(ctx)
+    events = [PROVENANCE, {"type": "chat_token", "token": "QC done."}, {"type": "chat_done"},
+              {"type": "artifacts", "items": FILES, "bundle_url": "/api/bundle/root/r6"}, USAGE]
+    _turn(_conn(ctx), cid, events, run_id="r6")
+    msgs = _messages(ctx, cid)
+    assert [m["content"].split("\n")[0] for m in msgs] == [
+        "Cluster the retina", "**Step 1: Run QC on the retina sample**", "QC done.", "", "**Run resources and cost**"]
+    record, usage = msgs[1], msgs[4]
+    assert record["meta"] == {"stream_id": "provenance:r6:1:used:2"}
+    assert usage["meta"] == {"stream_id": "usage:r6"}
+    # The page's own saves of the same two messages return these copies.
+    for m in (record, usage):
+        saved = client.post(f"/api/conversations/{cid}/messages",
+                            json={"role": "assistant", "content": m["content"], "kind": "text", "meta": m["meta"]}).json()
+        assert saved["duplicate"] is True
+    assert len(_messages(ctx, cid)) == 5
+
+
+def test_a_run_with_no_actual_figures_saves_no_cost():
+    from aiscientist.gateway import run_history
+    assert run_history.usage_message({"stream_id": "s"}, {"type": "run_usage", "estimate": {}}) is None
+
+
+RECORDS_HARNESS = r"""
+const vm = require("vm");
+const src = require("fs").readFileSync(0, "utf8");
+const api = vm.runInNewContext(src + "\n;({ stepProvenanceMarkdown, runUsageMarkdown })",
+                               { JSON, Array, Object, Number, String, Math });
+const cases = JSON.parse(process.argv[1]);
+console.log(JSON.stringify({ provenance: cases.provenance.map(api.stepProvenanceMarkdown),
+                             usage: cases.usage.map(api.runUsageMarkdown) }));
+"""
+
+
+def test_the_page_and_the_gateway_write_the_same_step_record_and_cost():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    from aiscientist.gateway import run_history
+    source = APP_JS.read_text(encoding="utf-8")
+    names = ("planSettingText", "planToolText", "planSkillText", "stepProvenanceMarkdown", "estimateNumber",
+             "estimateRange", "estimateCell", "runUsageMarkdown")
+    block = "".join(_js_function(source, n) for n in names)
+    provenance = [PROVENANCE,
+                  {"id": 2, "step": "Cluster", "status": "failed", "tools": [{"tool": "run_leiden", "ok": False}]},
+                  {"step": "Skipped step", "status": "skipped", "planned_skills": [{"name": "x"}], "skills": []},
+                  {"id": 4, "step": "Settings", "status": "used", "provider_changes": [{"resolution": [0.5, 1.0]},
+                                                                                       {"note": ""}, None, True]}]
+    usage = [USAGE,
+             {"estimate": {"total": {"unknown": True}}, "actual": {"seconds": 59, "cpu_hours": 0.004, "gpu_hours": 0,
+                                                                   "cost": 0, "rough": False}},
+             {"estimate": {"rates_configured": True, "currency": "E|R", "total": {"partial": True,
+                           "seconds": [7200, 7200], "cpu_hours": [3, 3.04], "gpu_hours": [1, 1.5], "cost": [2, 9]}},
+              "actual": {"cpu_hours": 12345.678, "cost": 9.995}}]
+    done = subprocess.run([node, "-e", RECORDS_HARNESS, json.dumps({"provenance": provenance, "usage": usage})],
+                          input=block, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    page = json.loads(done.stdout)
+    assert page["provenance"] == [run_history.provenance_markdown(r) for r in provenance]
+    assert page["usage"] == [run_history.usage_markdown(u) for u in usage]
+
+
+def _js_function(source: str, name: str) -> str:
+    """The whole text of ``function name(…) { … }``, by matching braces."""
+    start = source.index(f"function {name}(")
+    depth, i = 0, source.index("{", source.index(")", start))
+    while True:
+        ch = source[i]
+        depth += ch == "{"
+        depth -= ch == "}"
+        i += 1
+        if depth == 0:
+            return source[start:i] + "\n"
