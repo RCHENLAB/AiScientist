@@ -137,3 +137,15 @@ def test_workflow_graph_is_consistent_and_code_derived():
     assert any(e["source"] == "tool:mcp_run_scanpy_qc" and e["target"] == "tool:mcp_run_clustering" for e in pipe)
     assert any(e["source"] == "tool:mcp_run_cellqc" and e["target"] == "tool:mcp_run_clustering" for e in pipe)
     assert not any(e["source"] == "tool:mcp_run_scanpy_qc" and e["target"] == "tool:mcp_run_cellqc" for e in pipe)
+
+
+def test_scgpts_cpu_tools_sit_in_a_cpu_box_and_its_annotation_in_the_gpu_box():
+    """Only the tools a GPU server names in ``gpu_tools`` run on a GPU: scGPT's comparison and its job
+    checks are CPU jobs from the same image, and the System page shows them so."""
+    import pytest
+    by_name = {t["name"]: t for t in system_info.system_overview()["tools"]}
+    if "mcp_scgpt_annotate" not in by_name:
+        pytest.skip("scgpt-annotation is not configured here")
+    assert by_name["mcp_scgpt_annotate"]["runs_on"] == "gpu:scgpt"
+    assert by_name["mcp_scgpt_compare"]["runs_on"] == by_name["mcp_scgpt_job_status"]["runs_on"] == "hpc:scgpt"
+    assert by_name["mcp_scgpt_compare"]["where"] == system_info.PLACES["hpc:scgpt"][0]

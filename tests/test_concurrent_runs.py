@@ -252,3 +252,44 @@ def test_stop_answers_a_clarify_card_before_the_run_is_running():
     r = TestClient(gw_app.app).post("/api/chat/stop", json={"connection_id": c.id, "conversation_id": "conv-A"})
     assert r.json()["status"] == "stopping"
     assert run.plan_event.is_set() and run.plan_value == {"action": "cancel"}
+
+
+def test_a_relayed_jobs_model_calls_are_booked_to_the_run_and_step_that_started_it(monkeypatch, tmp_path):
+    """An MCP job's model calls are answered by the relay's own threads. Each call is booked to the run
+    and step that started the job, not to the session's newest run with no step ("Run setup")."""
+    import json
+    import time
+
+    from aiscientist.gateway import auth_routes
+    from aiscientist.gateway.llm_relay import LocalFS, ModelRelay
+
+    c = _conn()
+    a, in_a = _start(c, "conv-A", "runA")
+    b, _in_b = _start(c, "conv-B", "runB")      # started later: the newest live run
+    assert c.live_runs[-1] is b
+    booked = []
+    monkeypatch.setattr(auth_routes, "record_llm_call", lambda **kw: booked.append(kw))
+    monkeypatch.setattr(gw_app, "_push_usage", lambda *args: None)
+
+    def call(messages, max_tokens):
+        gw_app._record_lab_usage(c, role="curation", model="m", usage={"prompt_tokens": 1})
+        return "ok", {"prompt_tokens": 1, "completion_tokens": 1}
+
+    relay_dir = tmp_path / "relay"
+
+    def start_in_step():
+        gw_app._USAGE_STEP.set("Step 2: Build the gene-mechanism table")
+        return ModelRelay(LocalFS, str(relay_dir), call, poll_s=0.01, concurrency=2).start()
+
+    relay = in_a.run(start_in_step)
+    try:
+        for n in range(2):
+            LocalFS().write_atomic(str(relay_dir / "req" / f"p{n}.json"),
+                                   json.dumps({"messages": [{"role": "user", "content": "x"}]}).encode())
+        deadline = time.time() + 5
+        while len(list((relay_dir / "resp").glob("p*.json"))) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+    finally:
+        relay.stop()
+    assert [(r["run_id"], r["conversation_id"], r["step"]) for r in booked] == \
+        [("runA", "conv-A", "Step 2: Build the gene-mechanism table")] * 2

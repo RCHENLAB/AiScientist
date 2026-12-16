@@ -22,8 +22,12 @@ def _node_step_text(node: TaskNode) -> str:
         parts.append("This task is expected to produce: " + ", ".join(node.produces) + ".")
     if node.suggested_tool:
         parts.append(f"Suggested tool: {node.suggested_tool} (use it if it fits the task).")
-    parts.append("Do ONLY this task — earlier tasks already ran and their outputs exist; do not "
-                 "repeat or re-run them.")
+    # Only the tasks it depends on are sure to have run: one with none may start first, beside the rest.
+    if node.depends_on:
+        parts.append("Do ONLY this task — the tasks it depends on already ran and their outputs exist; do "
+                     "not repeat or re-run them.")
+    else:
+        parts.append("Do ONLY this task — the plan's other tasks run on their own; do not do their work here.")
     return " ".join(parts)
 
 

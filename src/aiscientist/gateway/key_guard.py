@@ -32,6 +32,7 @@ fingerprint (a hash prefix), never the secret.
 from __future__ import annotations
 
 import datetime as _dt
+import itertools
 import os
 import threading
 import time
@@ -66,12 +67,14 @@ def spike_settings() -> dict[str, Any]:
     }
 
 
-# Jobs that announced their own spending cap (the corpus scan): while one runs, its cap is added to
-# the floor for its key, so a scan the user started and capped is not taken for misuse. Each lapses
-# after ``_ALLOWANCE_TTL_S`` even if the job never said it ended.
+# Jobs that announced their own spending cap (the corpus scan, a relayed MCP job): while one runs, its
+# cap is added to the floor for its key, so a job the user started and capped is not taken for misuse.
+# Its calls stay in the spike window after it ends, and so does its allowance: it lapses one window
+# after the job said it ended, and after ``_ALLOWANCE_TTL_S`` if it never says so.
 _ALLOWANCES: dict[str, dict[int, tuple[float, float, float]]] = {}
 _ALLOWANCE_TTL_S = 12 * 3600
 _ALLOW_LOCK = threading.Lock()
+_ALLOW_IDS = itertools.count(1)
 # When each key was last checked for a spike, and when it last raised one (one alert per window).
 _LAST_CHECK: dict[str, float] = {}
 _LAST_ALERT: dict[str, float] = {}
@@ -116,6 +119,7 @@ class KeyUse:
     tz: Callable[[], str | None] | str | None = None
     allowance_usd: float = 0.0
     allowance_calls: float = 0.0
+    _allow_id: int = 0
     _over_limit_ok: bool = False
     _budget_cache: tuple[float, dict] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -124,18 +128,22 @@ class KeyUse:
 
     def __post_init__(self) -> None:
         if self.allowance_usd or self.allowance_calls:
+            self._allow_id = next(_ALLOW_IDS)
             with _ALLOW_LOCK:
-                _ALLOWANCES.setdefault(self.fingerprint, {})[id(self)] = (
+                _ALLOWANCES.setdefault(self.fingerprint, {})[self._allow_id] = (
                     float(self.allowance_usd), float(self.allowance_calls),
                     time.monotonic() + _ALLOWANCE_TTL_S)
 
     def close(self) -> None:
-        """The job ended: its spike allowance ends with it."""
+        """The job ended. Its calls stay in the spike window for one more window, and so does its
+        allowance: dropped at once, the job's own calls would read as a spike to the next call on the key
+        (the run's write-up, or another run's step), and the key would be paused under every run."""
+        until = time.monotonic() + spike_settings()["window_min"] * 60
         with _ALLOW_LOCK:
             held = _ALLOWANCES.get(self.fingerprint, {})
-            held.pop(id(self), None)
-            if not held:
-                _ALLOWANCES.pop(self.fingerprint, None)
+            if self._allow_id in held:
+                usd, calls, _ttl = held[self._allow_id]
+                held[self._allow_id] = (usd, calls, until)
 
     # --- before a call ---------------------------------------------------------------------------
 

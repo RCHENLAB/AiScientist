@@ -78,6 +78,35 @@ def test_a_steps_text_says_the_cap_that_applies_and_keeps_its_other_amounts(text
     assert restate(said, 0.55, was=1.0) == said
 
 
+# The step text of the staging plan of 12-15 (run 3064d7f621e3): the request named no amount, the card's cap
+# was $0.55 from the estimate, and the text said there was none.
+NO_CAP = ("Estimate only is off and no cost cap is set, since the user named none; the expected scale is about "
+          "300 genes, 4-5 minutes and about $0.30 with Claude Haiku, and the run goes ahead once started.")
+
+
+@pytest.mark.parametrize("text, said", [
+    (NO_CAP, NO_CAP.replace("no cost cap is set, since the user named none", "a cost cap of $0.55 is set")),
+    ("No cap is set because the user did not name one.", "A cap of $0.55 is set."),
+    ("It runs with no spending cap (the user named none).", "It runs with a spending cap of $0.55."),
+    ("It runs without a cost cap.", "It runs with a cost cap of $0.55."),
+    ("`max_cost_usd` is not set, since the user named no amount.", "The cost cap is $0.55."),
+    ("Run it; max_cost_usd stays unset.", "Run it; the cost cap stays $0.55."),
+    # what is no cost cap stays as written
+    ("Read every page, with no limit on the number of genes.", "Read every page, with no limit on the number of genes."),
+    ("There is no cap on the number of pages it reads.", "There is no cap on the number of pages it reads.")])
+def test_a_step_that_says_no_cap_is_set_states_the_cap_that_applies(text, said):
+    assert restate(text, 0.55) == said
+    assert restate(said, 0.55) == said
+    assert restate(said, 0.8) == said.replace("$0.55", "$0.80")     # a later change of the cap follows it
+
+
+@pytest.mark.parametrize("user, shown", [(None, "$0.55"), (UserCaps(request="at most $0.80"), "$0.80")])
+def test_the_card_never_says_no_cap_is_set_when_the_plan_sets_one(user, shown):
+    entry, s = costs(doc(step(None, text=NO_CAP)), user)
+    assert entry["cap_usd"] == float(shown[1:]) and s.settings == {"max_cost_usd": float(shown[1:])}
+    assert "no cost cap" not in s.text and f"a cost cap of {shown} is set;" in s.text
+
+
 # --- whose cap counts ---------------------------------------------------------------------------------------
 
 

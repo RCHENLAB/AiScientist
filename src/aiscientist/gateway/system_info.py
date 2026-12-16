@@ -157,6 +157,7 @@ class _ConfiguredMCPTool:
     category: str = "mcp"
     requires: tuple[str, ...] = ()
     reads_private_data: bool = True
+    wire: str = ""          # the tool's name on its server
 
 
 def _full_catalog() -> list[Any]:
@@ -175,7 +176,8 @@ def _full_catalog() -> list[Any]:
         for entry in server.tools:
             name = server.planner_name(entry["name"])
             if name not in names:
-                out.append(_ConfiguredMCPTool(name, f"MCP {server.name}: {entry['description']}", server))
+                out.append(_ConfiguredMCPTool(name, f"MCP {server.name}: {entry['description']}", server,
+                                              wire=entry["name"]))
                 names.add(name)
     return out
 
@@ -212,6 +214,7 @@ PLACES: dict[str, tuple[str, str]] = {
     "image:cpu": ("Contained CPU runtime", "A pinned MCP image in the session's compute environment; "
                   "its inprocess declaration does not import scientific code into the gateway."),
     "gpu:scgpt": ("HPC3 GPU · scGPT", "A short GPU batch job per annotation."),
+    "hpc:scgpt": ("HPC3 · scGPT (CPU)", "scGPT's comparison and job checks: a CPU job from the same pinned image."),
     "sandbox": ("HPC3 · code sandbox (Slurm)",
                 "run_code: Python the Scientist writes, run as a Slurm job next to the data."),
 }
@@ -235,7 +238,12 @@ def _tool_place(t: Any) -> str:
     from ..tools import catalog as tool_catalog
 
     if isinstance(t, _ConfiguredMCPTool):
-        return "image:cpu" if t.server.runs_on == "inprocess" else t.server.runs_on
+        if t.server.runs_on == "inprocess":
+            return "image:cpu"
+        # A GPU server's other tools (scGPT's comparison, its job checks) run in a CPU job.
+        if t.server.runs_on == "gpu:scgpt" and not t.server.needs_gpu(t.wire):
+            return "hpc:scgpt"
+        return t.server.runs_on
     m = tool_catalog.manifest(t.name)
     if m is not None:
         return m.runs_on

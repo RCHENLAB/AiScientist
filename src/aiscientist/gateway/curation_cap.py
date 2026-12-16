@@ -12,7 +12,9 @@ It stays the user's on every later version of the plan, until the user changes o
 is read by code; no model is asked.
 
 The step's text often states the cap too ("The run is capped at $1.00"). :func:`restate` keeps that number
-the same as the cap that applies.
+the same as the cap that applies. Where the request names no amount the planner may write that no cap is set
+("no cost cap is set, since the user named none"), though the plan then sets one from the estimate:
+:func:`restate` states that cap there instead.
 """
 from __future__ import annotations
 
@@ -47,6 +49,21 @@ _AFTER_BOUND = re.compile(r"\s*-?\s*(?:max(?:imum)?|budget|or less|at most|tops)
 _FROM_TO = re.compile(rf"\bfrom\s+(?:US\$|\$|USD)?\s*{_NUM}\s*(?:USD|dollars?|cents?)?\s+to\s+", re.IGNORECASE)
 # A request about what the curation may spend, without an amount: "halve the cap", "drop the cost limit".
 _ABOUT_CAP = re.compile(rf"{_CAP_WORDS}|\b(?:cost|costs|spend|spending|budget)\b|花费|费用|预算", re.IGNORECASE)
+# A step's words that no cap is set: "no cost cap is set, since the user named none", "with no spending cap
+# (the user named none)", "without a cap.", "`max_cost_usd` is not set". The cap's name must be followed by
+# the verb, the reason or the end of the clause, so "no cap on the number of pages" is left as it is; a bare
+# "limit" is a tool's row limit as often as a cost's. The reason goes with the clause.
+_CAP_NOUN = (r"(?:(?:cost|spending|spend|budget|model[- ]cost)\s+)?(?:cap|ceiling)\b|(?:cost|spending|budget)\s+limit\b"
+             rf"|`?{SETTING}\b`?")
+_REASON = (r"\s*,?\s*\b(?:since|because|as)\s+(?:the\s+)?(?:user|request|researcher)\b[^,;:.!?\n]*"
+           r"|\s*\((?:the\s+)?(?:user|request|researcher)\b[^)]*\)")
+_SET = r"\s+(?:is|was|has\s+been|gets|will\s+be)\s+(?:set|given|named|applied|specified|passed|used)\b"
+_NO_CAP = re.compile(
+    rf"\b(?P<no>no|without\s+(?:a|any))\s+(?P<noun>{_CAP_NOUN})(?P<verb>{_SET})?"
+    rf"(?:(?P<why>{_REASON})|(?=\s*(?:[.;,:)]|$)))", re.IGNORECASE)
+_UNSET = re.compile(
+    rf"(?<![\w`])(?:the\s+)?(?P<noun>{_CAP_NOUN})\s+(?P<verb>is|was|stays|remains)\s+"
+    rf"(?:not\s+set|unset|left\s+(?:unset|empty|out)|omitted)\b(?P<why>{_REASON})?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -169,7 +186,35 @@ def restate(text: str, cap: float, *, was: "float | None" = None) -> str:
             continue
         shown = f"{cap:.2f}"
         out = out[:a.start] + (f"${shown}" if _MONEY.match(text, a.start) else shown) + out[a.end:]
-    return out
+    return _no_cap_restated(out, cap)
+
+
+def _noun(m: "re.Match[str]") -> str:
+    noun = " ".join(m.group("noun").split())
+    return "cost cap" if noun.strip("`").lower() == SETTING else noun
+
+
+def _upper(text: str, m: "re.Match[str]") -> bool:
+    """Whether what replaces ``m`` begins a sentence: it did, or it opens the text or follows one's end."""
+    head = text[:m.start()].rstrip()
+    return m.group(0)[:1].isupper() or not head or head[-1] in ".!?:"
+
+
+def _no_cap_restated(text: str, cap: float) -> str:
+    """``text`` with each clause that says no cap is set stating ``cap``: "no cost cap is set, since the user
+    named none" -> "a cost cap of $0.55 is set"; "the cap is not set" -> "the cap is $0.55"."""
+    shown = f"${cap:.2f}"
+
+    def said(m: "re.Match[str]") -> str:
+        lead = "with a" if m.group("no").lower().startswith("without") else "a"
+        out = f"{lead} {_noun(m)} of {shown}{m.group('verb') or ''}"
+        return out[:1].upper() + out[1:] if _upper(text, m) else out
+
+    def unset(m: "re.Match[str]") -> str:
+        out = f"the {_noun(m)} {m.group('verb')} {shown}"
+        return out[:1].upper() + out[1:] if _upper(text, m) else out
+
+    return _UNSET.sub(unset, _NO_CAP.sub(said, text))
 
 
 def restated_agenda(agenda: "list[str]", doc: PlanDoc) -> "list[str]":

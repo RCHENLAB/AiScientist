@@ -274,6 +274,10 @@ def test_adapter_clamps_and_refusals(monkeypatch):
     assert "RETIGENE_PROVIDER" not in search.setup and search.read_only == (INDEX,)
     assert a.prepare({"curation_id": "c", "limit": 500}, executor, tool="get_evidence").arguments["limit"] == 20
     assert a.prepare({"curation_id": "c"}, executor, tool="get_genes").arguments["top"] == 100
+    # search_passages: the 10 its description promises, not the server's default 5; never more.
+    assert a.prepare({"query": "q"}, executor, tool="search_passages").arguments["top_k"] == retigene.MAX_PASSAGES
+    assert a.prepare({"query": "q", "top_k": 3}, executor, tool="search_passages").arguments["top_k"] == 3
+    assert a.prepare({"query": "q", "top_k": 50}, executor, tool="search_passages").arguments["top_k"] == 10
     table = a.prepare({"phenotypes": ["RP"], "limit": 200}, executor, tool="find_genes")
     assert table.arguments["limit"] == retigene.MAX_TABLE_ROWS and table.read_only == (INDEX,)
     assert table.around is None and "RETIGENE_PROVIDER" not in table.setup      # a lookup calls no model
@@ -423,6 +427,23 @@ def test_collector_bounds_long_results_and_keeps_them_whole(tmp_path, monkeypatc
                                   tool="search_sentences")
     assert len(out) < 14000 and shown["sentences_omitted"] > 0
     assert shown["sentences"].count("\n") + 1 + shown["sentences_omitted"] == 120
+
+
+def test_ten_passages_reach_the_model_whole(tmp_path, monkeypatch, capsys):
+    """search_passages' ten passages of about 300 words each: the model reads all ten, not the first five."""
+    from aiscientist.agents import research_harness
+    text = ("Rhodopsin variants misfold in the endoplasmic reticulum and act dominantly on rod outer segments. " * 20)
+    passages = [{"pmid": str(30000000 + i), "page": 3, "chunk": 12, "title": "Rhodopsin and retinitis pigmentosa " * 3,
+                 "cosine": 0.71, "scope": "corpus", "text": text[:1950]} for i in range(10)]
+    result = {"query": "q", "gene_facts": {"gene": "RHO", "inheritance": "AD, AR", "diseases": ["RP"] * 20},
+              "passages": passages}
+    _, out, shown = run_collector(tmp_path, monkeypatch, capsys, result, tool="search_passages")
+    assert len(shown["passages"]) == 10 and "passages_omitted" not in shown and "full_result" not in shown
+    assert len(out) < research_harness._FEED_RESULT_CHARS - 1000          # fed to the Scientist whole
+    # Another tool's long result is still cut at the usual bound.
+    rows = [{"gene": f"G{i}", "quote": " ".join(["photoreceptor"] * 300)} for i in range(10)]
+    _, out, shown = run_collector(tmp_path, monkeypatch, capsys, {"rows": rows}, tool="get_evidence")
+    assert len(out) < 14000 and shown["rows_omitted"] > 0
 
 
 def test_a_verify_page_cut_short_still_leads_the_agent_to_every_gene(tmp_path, monkeypatch, capsys):

@@ -40,6 +40,9 @@ MAX_SENTENCE_LINES = 40
 MAX_EVIDENCE_ROWS = 20
 MAX_GENE_ROWS = 100
 MAX_TABLE_ROWS = 40
+# search_passages returns at most 10 passages (its description says so to the model and the planner), but
+# 5 when top_k is not given: the bridge asks for the 10, and the collector's bound fits them.
+MAX_PASSAGES = 10
 
 # Runs inside the image after a successful CLI call. Only deliverables enter artifacts/, which the executor
 # mirrors to the website; every server path in the result is named by where the run's results keep it.
@@ -90,10 +93,13 @@ full = dest / (os.environ["AISCI_MCP_TOOL"] + "-" + os.environ["AISCI_MCP_CALL"]
 full.write_text(json.dumps(result))
 def size():
     return len(json.dumps(result))
+# What the model reads of one result, in characters (``most`` for the whole of it). Ten passages of about
+# 300 words need more than other results, and still fit in what the Scientist is fed of one result (24,000).
+bound, most = (22000, 23000) if os.environ["AISCI_MCP_TOOL"] == "search_passages" else (12000, 14000)
 for key in ("rows", "passages", "curations", "genes"):
     items = result.get(key)
-    if isinstance(items, list) and size() > 12000:
-        kept, budget = [], 12000 - (size() - len(json.dumps(items)))
+    if isinstance(items, list) and size() > bound:
+        kept, budget = [], bound - (size() - len(json.dumps(items)))
         for item in items:
             budget -= len(json.dumps(item)) + 2
             if budget < 0:
@@ -107,17 +113,17 @@ for key in ("rows", "passages", "curations", "genes"):
             # agent reads every gene (it pages by next_offset).
             result["next_offset"] = result["offset"] + len(kept)
 lines = result.get("sentences")
-if isinstance(lines, str) and size() > 12000:
+if isinstance(lines, str) and size() > bound:
     rows = lines.split("\\n")
     keep = rows[:]
-    while keep and size() - len(json.dumps(lines)) + len(json.dumps("\\n".join(keep))) > 12000:
+    while keep and size() - len(json.dumps(lines)) + len(json.dumps("\\n".join(keep))) > bound:
         keep.pop()
     result["sentences"] = "\\n".join(keep)
     result["sentences_omitted"] = len(rows) - len(keep)
     result["full_result"] = "retigene/" + full.name
-if isinstance(result.get("markdown"), str) and size() > 14000:
+if isinstance(result.get("markdown"), str) and size() > most:
     result["markdown"] = result["markdown"][:8000] + "\\n... (the whole report is in retigene/" + str(cid) + "/report.md)"
-if size() > 14000:
+if size() > most:
     result = {k: result[k] for k in ("curation_id", "build_id", "state", "error", "files")
               if k in result and len(json.dumps(result[k])) < 1000}
     result.update(response_omitted=True, full_result="retigene/" + full.name)
@@ -331,6 +337,8 @@ class RetigeneAdapter:
         args = dict(args)
         if tool == "search_sentences":
             args["limit"] = max(1, min(int(args.get("limit") or MAX_SENTENCE_LINES), MAX_SENTENCE_LINES))
+        elif tool == "search_passages":
+            args["top_k"] = max(1, min(int(args.get("top_k") or MAX_PASSAGES), MAX_PASSAGES))
         elif tool == "get_evidence":
             args["limit"] = max(1, min(int(args.get("limit") or MAX_EVIDENCE_ROWS), MAX_EVIDENCE_ROWS))
         elif tool in ("find_genes", "find_mechanisms"):

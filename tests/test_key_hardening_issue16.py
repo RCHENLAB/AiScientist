@@ -360,6 +360,7 @@ def test_a_heavy_but_usual_key_and_a_capped_scan_are_not_spikes(db, store):
     scan = _use(db, store, cred, allowance_usd=20, allowance_calls=20000)
     assert db["guard"].check_spike(scan, force=True) is None
     scan.close()
+    db["guard"]._ALLOWANCES.clear()        # its allowance has lapsed (the next test: how long it stays)
     # The same hour against a history that was already this busy.
     _record(db, fp=fp, when=now - dt.timedelta(days=2), n=900, usd=0.001)
     assert db["guard"].check_spike(_use(db, store, cred), force=True) is None
@@ -486,3 +487,22 @@ def test_a_paused_key_cannot_be_tested(store, monkeypatch):
     store.set_paused("alice", cred["id"], True, by="owner")
     r = TestClient(gw_app.app).post(f"/api/llm-credentials/{cred['id']}/verify?user=alice")
     assert r.status_code == 409 and r.json()["cause"] == "paused" and called == []
+
+
+def test_a_finished_jobs_allowance_stays_while_its_calls_are_in_the_window(db, store, monkeypatch):
+    """A relayed job's calls stay in the spike window after the job ends, and so does its allowance: the
+    next call on the key (the run's write-up, another run's step) does not take them for a spike."""
+    cred = _cred(store)
+    fp = cred["key_fingerprint"]
+    now = dt.datetime.now(dt.timezone.utc)
+    _record(db, fp=fp, when=now - dt.timedelta(days=3), n=169, usd=0.005)   # the key's usual busiest hour
+    _record(db, fp=fp, when=now - dt.timedelta(minutes=10), n=2476, usd=0.0004)
+    job = _use(db, store, cred, allowance_usd=1.0, allowance_calls=20000)
+    assert db["guard"].check_spike(job, force=True) is None
+    job.close()
+    assert db["guard"].check_spike(_use(db, store, cred), force=True) is None
+    assert not store.get_public("alice", cred["id"])["paused_at"]
+    # One window after the job ended its allowance is gone, and so are its calls from the window.
+    later = db["guard"].time.monotonic() + 3601
+    monkeypatch.setattr(db["guard"].time, "monotonic", lambda: later)
+    assert db["guard"]._allowance(fp) == (0.0, 0.0)

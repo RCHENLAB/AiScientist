@@ -213,10 +213,12 @@ release holds its skill with the same image digest.
   amount written as a cap in the request or in a reply to the plan, or a value changed on the card
   (0 there gives it back to the estimate). A `max_cost_usd` the planner wrote into the step on its
   own does not count (`gateway/curation_cap.py`). The cap is written into the step's settings as
-  `max_cost_usd`, which the run applies as an approved setting, and a cap the step's text states is
-  set to the same amount: the server does not start a curation whose estimate is above it, and the
-  relay stops answering at it. A spike allowance for that amount is announced for the key while the job
-  runs. On the lab's shared model or the session's GPU there is no estimate job, and the card says
+  `max_cost_usd`, which the run applies as an approved setting, and the step's text states the same
+  amount, also where the planner wrote that no cap is set: the server does not start a curation whose
+  estimate is above it, and the relay stops answering at it. A spike allowance for that amount (and
+  20,000 calls) is announced for the key while the job runs, and kept one spike window (an hour) after
+  it ends, while the job's calls still count there. Each relayed call is booked to the run and step
+  that started the job. On the lab's shared model or the session's GPU there is no estimate job, and the card says
   the curation costs nothing on the API account.
 - **Cache.** Model replies are kept in the user's tool cache
   (`$AISCIENTIST_TOOL_CACHE/retigene-rag/cache`), so a question asked again reads nothing
@@ -234,7 +236,9 @@ release holds its skill with the same image digest.
 - **Bounds.** `search_sentences` pages are at most 40 lines, `get_evidence` at most 20 rows
   `get_genes` at most 100 rows, `find_genes` at most 40 rows beside its complete list of
   gene symbols, and a `verify_genes` page under 11,000 characters; a page trimmed in transport
-  points `next_offset` at the first gene it left out. A longer result is trimmed to fit the transport bound,
+  points `next_offset` at the first gene it left out. `search_passages` is asked for 10 passages
+  unless the call names fewer (the server's default is 5, its description says at most 10), and its
+  result is bounded at 22,000 characters, so the ten reach the model. A longer result is trimmed to fit the transport bound,
   says how much was left out, and is kept whole in `artifacts/retigene/<tool>-<call>.json`,
   where `<call>` names the call's arguments, so a later call of the same tool keeps its own file.
 - **Meetings.** The registry's `lookups` are `get_gene`, `find_genes`, `search_sentences`,

@@ -17,6 +17,7 @@ side's own retries), anything else fails that one prompt, which the job retries.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import posixpath
@@ -156,7 +157,11 @@ class ModelRelay:
     ``call(messages, max_tokens) -> (text, usage)`` makes one model call with the user's key.
     ``price(usage) -> USD | None``; ``record(usage, duration_ms, error_type)`` books the call against
     the user's account. ``max_cost_usd``: once this scan's calls have cost that much, every further
-    prompt is answered with a ``stop``. ``should_stop``: the run was stopped."""
+    prompt is answered with a ``stop``. ``should_stop``: the run was stopped.
+
+    Each prompt is answered in a copy of the context :meth:`start` was called in: the caller's run and
+    plan step (the gateway's context variables) go with every call, so its usage is booked to the run
+    and step that started the job, not to whichever run of the session is newest."""
 
     def __init__(self, fs_factory: Callable[[], RelayFS], relay_dir: str,
                  call: Callable[[list[dict[str, Any]], int], tuple[str, dict[str, Any]]] | None = None, *,
@@ -183,10 +188,12 @@ class ModelRelay:
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
         self._inflight: set[str] = set()
+        self._context = contextvars.copy_context()
 
     # --- lifecycle -------------------------------------------------------------------------------
 
     def start(self) -> "ModelRelay":
+        self._context = contextvars.copy_context()
         self._thread = threading.Thread(target=self._loop, name="model-relay", daemon=True)
         self._thread.start()
         return self
@@ -234,7 +241,7 @@ class ModelRelay:
                         if name in self._inflight:
                             continue
                         self._inflight.add(name)
-                    pool.submit(self._answer, name)
+                    pool.submit(self._context.copy().run, self._answer, name)
                 self._halt.wait(self._poll)
         finally:
             pool.shutdown(wait=True, cancel_futures=True)

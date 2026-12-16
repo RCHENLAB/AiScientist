@@ -706,17 +706,14 @@ class Connection:
         self._publish(payload)
 
     def _save_to_chat(self, payload: dict[str, Any], run: RunState | None, open_turn: bool) -> None:
-        """Save the message a run's event ends its turn with (its reply, or its files) to the account's
-        chat the run belongs to, before the event is sent: the reply reaches the chat's history with no
-        window connected, and a window that saves it too gets back this copy (``run_history``). Only a
-        run's own turn is saved, never the connection's stream of a run that has none. Never raises: a
-        failed save leaves the page's save, as before."""
+        """Save the message a run's event adds to its chat (a step's record, its reply, its files, its
+        cost) to the account's chat the run belongs to, before the event is sent: it reaches the chat's
+        history with no window connected, and a window that saves it too gets back this copy
+        (``run_history``). Only a run's own turn is saved, never the connection's stream of a run that
+        has none. Never raises: a failed save leaves the page's save, as before."""
         if not (_AUTH_ENABLED and self.app_user_id) or run is None or run.stream is None:
             return
-        if payload.get("type") == "artifacts":
-            message = run_history.artifacts_message(run.stream, payload)
-        else:
-            message = run_history.answer_message(run.stream, payload) if open_turn else None
+        message = run_history.message_for(run.stream, payload, open_turn)
         if message is None:
             return
         try:
